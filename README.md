@@ -132,14 +132,14 @@ To work on a folder outside the workspace, `search_files` locates it and `import
 
 New tasks are classified by the configured model into **Email**, **Coding**, **Calendar**, or **Other**. The task waits in Other while classification runs, then moves to its tab. Classification must succeed before any tool can run; if it fails, the task is blocked and reports the error.
 
-- **Email** — Gmail-polled tasks go here directly. Every email task is required to produce a reply draft, even in summary-only mode.
+- **Email** — Gmail-polled tasks go here directly. Every email task is required to produce a draft, even in summary-only mode; replies are threaded, while tasks you create yourself become new outbound emails.
 - **Coding** — the daemon starts a smelt session inside a detached `screen` server, with the target project as its working directory. Press `enter` on the Coding tab to attach to the live smelt TUI (works while it is still running). Detach with `Ctrl-A D` to return to trout. This is intentionally a background smelt TUI rather than `smelt --headless`, because a headless smelt holds the session lock and cannot be resumed concurrently.
 - **Calendar** — calendar tasks plus a daily overview task created at 8am local time (or when the daemon next starts after 8am).
 - **Other** — everything else, including tasks waiting for classification.
 
 Tool access is scoped by category and enforced both in the tool schemas sent to the model and again in the executor:
 
-- **Email** — no tools. Email agents only produce a reviewable reply draft and cannot search or read files, run commands, browse, or use calendar tools.
+- **Email** — no tools. Email agents only produce a reviewable draft and cannot search or read files, run commands, browse, or use calendar tools.
 - **Calendar** — only the three calendar tools. File, host-search, shell, import, and web tools are blocked.
 - **Coding** — delegated to smelt. If trout's executor is used as a fallback, it may use file, shell, search, web, and import tools, but not calendar tools.
 - **Other** — the full toolset.
@@ -148,8 +148,8 @@ Tool access is scoped by category and enforced both in the tool schemas sent to 
 
 Set **Email mode** in config:
 
-- **Summary only** — agent posts a summary; email tasks still include a reviewable reply draft, and nothing is sent automatically
-- **Draft + wait** — agent drafts a reply; press `y` to send or `n` to edit before sending
+- **Summary only** — agent posts a summary; email tasks still include a reviewable draft, and nothing is sent automatically
+- **Draft + wait** — agent drafts an email; press `y` to send or `n` to edit before sending
 - **Auto send** — agent drafts and sends immediately
 
 ### Gmail OAuth

@@ -120,3 +120,97 @@ func TestAddEmailTaskPersistsMetadata(t *testing.T) {
 		t.Fatalf("metadata = %+v, want %+v", got.EmailMeta, meta)
 	}
 }
+
+func TestIsInboundEmailTask(t *testing.T) {
+	inbound := &Task{EmailMeta: &EmailMeta{From: "alice@example.com"}}
+	direct := &Task{Title: "Write an intro email to Bob"}
+	legacyInbound := &Task{Description: "From: alice@example.com\n\nhello"}
+
+	if !isInboundEmailTask(inbound) {
+		t.Fatal("metadata-backed email task should be inbound")
+	}
+	if !isInboundEmailTask(legacyInbound) {
+		t.Fatal("task with a From line should be treated as inbound")
+	}
+	if isInboundEmailTask(direct) {
+		t.Fatal("user-created email request should not be treated as inbound")
+	}
+}
+
+func TestDirectEmailPromptDoesNotAssumeReply(t *testing.T) {
+	cfg := &Config{EmailMode: EmailModeSummaryOnly}
+	task := &Task{
+		Title:       "Email Bob about the launch",
+		Description: "Write a short email to bob@example.com asking if he is free Friday.",
+		Category:    CategoryEmail,
+	}
+
+	prompt := buildAgentSystemPrompt(cfg, task, "", CategoryEmail)
+
+	if strings.Contains(prompt, "MUST reply") {
+		t.Fatalf("direct email request prompt assumes a reply:\n%s", prompt)
+	}
+	if strings.Contains(prompt, `subject "Re: `+task.Title+`"`) {
+		t.Fatalf("direct email request prompt uses Re: task title:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "direct email request") {
+		t.Fatalf("direct email request prompt missing outbound guidance:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "do not prefix the subject with \"Re:\"") {
+		t.Fatalf("direct email request prompt does not forbid Re: subject:\n%s", prompt)
+	}
+}
+
+func TestInboundEmailPromptStillReplies(t *testing.T) {
+	cfg := &Config{EmailMode: EmailModeSummaryOnly}
+	task := &Task{
+		Title:       "Question about the launch",
+		Description: "From: Alice <alice@example.com>\n\nCan we move the launch?",
+		Category:    CategoryEmail,
+		EmailMeta:   &EmailMeta{From: "Alice <alice@example.com>"},
+	}
+
+	prompt := buildAgentSystemPrompt(cfg, task, "", CategoryEmail)
+
+	if !strings.Contains(prompt, "MUST reply to Alice <alice@example.com>") {
+		t.Fatalf("inbound email prompt should require a reply:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, `subject "Re: `+task.Title+`"`) {
+		t.Fatalf("inbound email prompt should use a Re: subject:\n%s", prompt)
+	}
+}
+
+func TestRequiredEmailDraftPromptForDirectRequest(t *testing.T) {
+	task := &Task{
+		Title:       "Email Bob about the launch",
+		Description: "Write a short email to bob@example.com asking if he is free Friday.",
+	}
+
+	prompt := buildRequiredEmailDraftPrompt(task)
+
+	if strings.Contains(prompt, "Write a reply") {
+		t.Fatalf("direct request fallback prompt asks for a reply:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "subject: Re: "+task.Title) {
+		t.Fatalf("direct request fallback prompt uses Re: task title:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "do not prefix the subject with \"Re:\"") {
+		t.Fatalf("direct request fallback prompt missing subject guidance:\n%s", prompt)
+	}
+}
+
+func TestRequiredEmailDraftPromptForInboundMail(t *testing.T) {
+	task := &Task{
+		Title:     "Question about the launch",
+		EmailMeta: &EmailMeta{From: "alice@example.com"},
+	}
+
+	prompt := buildRequiredEmailDraftPrompt(task)
+
+	if !strings.Contains(prompt, "Write a reply") {
+		t.Fatalf("inbound fallback prompt should ask for a reply:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "to: alice@example.com") || !strings.Contains(prompt, "subject: Re: "+task.Title) {
+		t.Fatalf("inbound fallback prompt should address the sender with a Re: subject:\n%s", prompt)
+	}
+}

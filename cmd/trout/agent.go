@@ -130,12 +130,12 @@ func processTask(cfg *Config, task *Task, store *Store) {
 	body, emailDraft := parseEmailDraft(raw)
 	applyReplyContext(task, emailDraft)
 
-	// Email tasks always get a reply draft, even when the main response forgot
-	// the block or email mode is summary-only.
+	// Email tasks always get a draft, even when the main response forgot the
+	// block or email mode is summary-only.
 	if effectiveCategory(task) == CategoryEmail && emailDraft == nil {
 		generated, genErr := generateRequiredEmailDraft(cfg, task)
 		if genErr != nil {
-			body += fmt.Sprintf("\n\n*Email task: could not generate the mandatory reply draft: %s*", genErr)
+			body += fmt.Sprintf("\n\n*Email task: could not generate the mandatory draft: %s*", genErr)
 		} else {
 			emailDraft = generated
 		}

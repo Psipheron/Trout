@@ -52,6 +52,7 @@ type configModel struct {
 	daemonPID     int
 	statusMsg     string
 	width, height int
+	returnTo      listModel
 }
 
 func newConfigModel(store *Store, cfg *Config, w, h int) configModel {
@@ -105,8 +106,7 @@ func (m configModel) updateNav(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	max := int(cfgFieldCount) - 1
 	switch msg.String() {
 	case "esc", "q":
-		lm := newListModel(m.store)
-		lm.width, lm.height = m.width, m.height
+		lm := m.returnTo.restored(m.store, m.width, m.height)
 		return lm, storeTick(false)
 	case "ctrl+c":
 		return m, tea.Quit

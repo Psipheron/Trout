@@ -258,7 +258,9 @@ func (m listModel) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if cfg == nil {
 			cfg = defaultConfig()
 		}
-		return newConfigModel(m.store, cfg, m.width, m.height), nil
+		config := newConfigModel(m.store, cfg, m.width, m.height)
+		config.returnTo = m
+		return config, nil
 
 	case "enter":
 		if len(tasks) > 0 {
@@ -275,10 +277,29 @@ func (m listModel) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, attachSmeltCmd(task)
 			}
 			detail := newDetailModel(m.store, task, m.width, m.height)
+			detail.returnTo = m
 			return detail, storeTick(task.Processing)
 		}
 	}
 	return m, nil
+}
+
+// restored returns the list screen to its previous state after a child view
+// (task detail or config) closes. Keeping the whole listModel preserves the
+// active tab, cursor, and filter instead of dropping back to the default tab.
+func (m listModel) restored(store *Store, w, h int) listModel {
+	if m.store == nil {
+		m = newListModel(store)
+	}
+	m.store = store
+	m.width, m.height = w, h
+	m.view = viewList
+	if n := len(m.visibleTasks()); n == 0 {
+		m.cursor = 0
+	} else if m.cursor >= n {
+		m.cursor = n - 1
+	}
+	return m
 }
 
 func (m listModel) updateAddTitle(msg tea.KeyMsg) (tea.Model, tea.Cmd) {

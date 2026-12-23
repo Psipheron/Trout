@@ -251,6 +251,14 @@ func emailSender(task *Task) string {
 	return ""
 }
 
+// isInboundEmailTask reports whether the task came from a received email and
+// therefore needs a threaded reply. Tasks the user creates themselves are
+// outbound email requests: the agent composes a new message for them instead
+// of assuming the user is replying to someone.
+func isInboundEmailTask(task *Task) bool {
+	return task != nil && (task.EmailMeta != nil || emailSender(task) != "")
+}
+
 // applyReplyContext copies the original message's threading metadata onto a
 // drafted reply. The model only supplies to/subject/body; In-Reply-To,
 // References, and Gmail's thread ID must come from the source message or the
@@ -281,16 +289,30 @@ func applyReplyContext(task *Task, draft *EmailDraft) {
 	}
 }
 
+// buildRequiredEmailDraftPrompt asks the model for the draft block that every
+// Email task must produce. Inbound mail gets a reply prompt; a user-created
+// request gets an outbound prompt that does not assume it is a reply.
+func buildRequiredEmailDraftPrompt(task *Task) string {
+	if isInboundEmailTask(task) {
+		sender := emailSender(task)
+		return fmt.Sprintf(
+			"Write a reply to this email task.\n\nTitle: %s\n\n%s\n\nReturn exactly:\n<!-- task-agent-email\nto: %s\nsubject: Re: %s\n---\nreply body\n-->",
+			task.Title, task.Description, sender, task.Title,
+		)
+	}
+	return fmt.Sprintf(
+		"Compose the email the user asked for in this task. Choose the recipient and a fitting subject from the request; do not assume this is a reply and do not prefix the subject with \"Re:\" unless the user explicitly asks for one.\n\nTitle: %s\n\n%s\n\nReturn exactly:\n<!-- task-agent-email\nto: recipient@example.com\nsubject: A clear subject\n---\nemail body\n-->",
+		task.Title, task.Description,
+	)
+}
+
 // generateRequiredEmailDraft is the fallback for an email task whose main
-// response omitted the draft block. Email tasks always get a reply draft.
+// response omitted the draft block. Email tasks always get a draft.
 func generateRequiredEmailDraft(cfg *Config, task *Task) (*EmailDraft, error) {
 	sender := emailSender(task)
-	system := "You write email replies. Return only a task-agent-email block, no prose and no code fence."
-	user := fmt.Sprintf(
-		"Write a reply to this email task.\n\nTitle: %s\n\n%s\n\nReturn exactly:\n<!-- task-agent-email\nto: %s\nsubject: Re: %s\n---\nreply body\n-->",
-		task.Title, task.Description, sender, task.Title,
-	)
-	raw, err := callLLMText(cfg, system, []llmMessage{{Role: "user", Content: user}})
+	inbound := isInboundEmailTask(task)
+	system := "You write email messages. Return only a task-agent-email block, no prose and no code fence."
+	raw, err := callLLMText(cfg, system, []llmMessage{{Role: "user", Content: buildRequiredEmailDraftPrompt(task)}})
 	if err != nil {
 		return nil, err
 	}
@@ -298,11 +320,15 @@ func generateRequiredEmailDraft(cfg *Config, task *Task) (*EmailDraft, error) {
 	if draft == nil {
 		return nil, fmt.Errorf("model did not return an email draft")
 	}
-	if draft.To == "" {
+	if draft.To == "" && inbound {
 		draft.To = sender
 	}
 	if draft.Subject == "" {
-		draft.Subject = "Re: " + task.Title
+		if inbound {
+			draft.Subject = "Re: " + task.Title
+		} else {
+			draft.Subject = task.Title
+		}
 	}
 	applyReplyContext(task, draft)
 	return draft, nil

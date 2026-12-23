@@ -36,6 +36,7 @@ type detailModel struct {
 	width        int
 	height       int
 	spinnerFrame int
+	returnTo     listModel
 }
 
 func newDetailModel(store *Store, task *Task, w, h int) detailModel {
@@ -114,8 +115,7 @@ func (m detailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m detailModel) keyThread(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q", "esc":
-		lm := newListModel(m.store)
-		lm.width, lm.height = m.width, m.height
+		lm := m.returnTo.restored(m.store, m.width, m.height)
 		return lm, storeTick(false)
 	case "ctrl+c":
 		return m, tea.Quit

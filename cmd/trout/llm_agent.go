@@ -185,7 +185,7 @@ func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category 
 	switch category {
 	case CategoryEmail:
 		b.WriteString("You are the email agent. You have no tools in this scope: do not search or read files, inspect the host, run commands, browse, or touch the calendar. ")
-		b.WriteString("Work only from the task text below and write a reviewable reply draft. ")
+		b.WriteString("Work only from the task text below and write a reviewable email draft. ")
 		b.WriteString("If information is missing, say so in the draft instead of trying to look it up.\n\n")
 	case CategoryCalendar:
 		b.WriteString("You are the calendar agent. You may use only the calendar tools. ")
@@ -209,7 +209,11 @@ func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category 
 	fmt.Fprintf(&b, "Status: %s\n\n", statusLabel(task.Status))
 
 	if category == CategoryEmail {
-		b.WriteString("Write a clear summary, then include the required reply draft block below. Do not claim to have inspected files or run commands.\n")
+		if isInboundEmailTask(task) {
+			b.WriteString("Write a clear summary, then include the required reply draft block below. Do not claim to have inspected files or run commands.\n")
+		} else {
+			b.WriteString("Write a clear summary, then include the required email draft block below. Do not claim to have inspected files or run commands.\n")
+		}
 	} else {
 		b.WriteString("Complete the task using tools, then write a clear summary. ")
 		if category == CategoryCalendar {
@@ -220,18 +224,29 @@ func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category 
 		}
 	}
 
-	if cfg.EmailMode != EmailModeSummaryOnly || category == CategoryEmail {
+	if category == CategoryEmail || cfg.EmailMode != EmailModeSummaryOnly {
 		sender := emailSender(task)
-		if category == CategoryEmail || sender != "" {
+		switch {
+		case category == CategoryEmail && isInboundEmailTask(task):
 			if sender == "" {
 				sender = "the original sender"
 			}
-			fmt.Fprintf(&b, "\nThis is an email task — you MUST reply to %s, subject \"Re: %s\". ", sender, task.Title)
+			fmt.Fprintf(&b, "\nThis is an inbound email task — you MUST reply to %s, subject \"Re: %s\". ", sender, task.Title)
 			b.WriteString("Append the draft in this exact block:\n")
-		} else {
-			b.WriteString("\nIf this task needs an email reply, append a draft in this exact block:\n")
+			b.WriteString("<!-- task-agent-email\nto: sender@example.com\nsubject: Re: Original Subject\n---\nReply body here.\n-->\n")
+		case category == CategoryEmail:
+			b.WriteString("\nThis is a direct email request from the user — compose a new email that fulfils it. ")
+			b.WriteString("Choose the recipient and a fitting subject from the request. Do not assume the user sent the original message, and do not prefix the subject with \"Re:\" unless the user explicitly asks for a reply. ")
+			b.WriteString("Append the draft in this exact block:\n")
+			b.WriteString("<!-- task-agent-email\nto: recipient@example.com\nsubject: A clear subject\n---\nEmail body here.\n-->\n")
+		case sender != "":
+			fmt.Fprintf(&b, "\nThis task is about an email — you MUST reply to %s, subject \"Re: %s\". ", sender, task.Title)
+			b.WriteString("Append the draft in this exact block:\n")
+			b.WriteString("<!-- task-agent-email\nto: sender@example.com\nsubject: Re: Original Subject\n---\nReply body here.\n-->\n")
+		default:
+			b.WriteString("\nIf this task needs an email, append a draft in this exact block:\n")
+			b.WriteString("<!-- task-agent-email\nto: recipient@example.com\nsubject: A clear subject\n---\nEmail body here.\n-->\n")
 		}
-		b.WriteString("<!-- task-agent-email\nto: sender@example.com\nsubject: Re: Original Subject\n---\nReply body here.\n-->\n")
 		if cfg.EmailMode == EmailModeAutoSend {
 			b.WriteString("The draft is sent automatically — write it ready to send.\n")
 		} else {
