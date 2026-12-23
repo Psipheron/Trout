@@ -281,6 +281,33 @@ func applyReplyContext(task *Task, draft *EmailDraft) {
 	}
 }
 
+// generateRequiredEmailDraft is the fallback for an email task whose main
+// response omitted the draft block. Email tasks always get a reply draft.
+func generateRequiredEmailDraft(cfg *Config, task *Task) (*EmailDraft, error) {
+	sender := emailSender(task)
+	system := "You write email replies. Return only a task-agent-email block, no prose and no code fence."
+	user := fmt.Sprintf(
+		"Write a reply to this email task.\n\nTitle: %s\n\n%s\n\nReturn exactly:\n<!-- task-agent-email\nto: %s\nsubject: Re: %s\n---\nreply body\n-->",
+		task.Title, task.Description, sender, task.Title,
+	)
+	raw, err := callLLMText(cfg, system, []llmMessage{{Role: "user", Content: user}})
+	if err != nil {
+		return nil, err
+	}
+	_, draft := parseEmailDraft(raw)
+	if draft == nil {
+		return nil, fmt.Errorf("model did not return an email draft")
+	}
+	if draft.To == "" {
+		draft.To = sender
+	}
+	if draft.Subject == "" {
+		draft.Subject = "Re: " + task.Title
+	}
+	applyReplyContext(task, draft)
+	return draft, nil
+}
+
 // parseEmailDraft extracts a <!-- task-agent-email ... --> block from raw text.
 // The block format is:
 //

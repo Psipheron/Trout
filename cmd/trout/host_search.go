@@ -99,16 +99,30 @@ func normalizeHostSearchRoot(root string) (string, error) {
 		return "", fmt.Errorf("search root %q is not a directory", abs)
 	}
 
-	allowed := []string{home}
-	if runtime.GOOS == "darwin" {
-		allowed = append(allowed, "/Volumes")
+	if hostPathAllowed(abs) {
+		return abs, nil
 	}
-	for _, base := range allowed {
+	return "", fmt.Errorf("search root must be inside %s", strings.Join(allowedHostRoots(), " or "))
+}
+
+// allowedHostRoots is the set of real-machine locations the agent may read
+// from: the user's home directory and external volumes.
+func allowedHostRoots() []string {
+	home, _ := os.UserHomeDir()
+	roots := []string{home}
+	if runtime.GOOS == "darwin" {
+		roots = append(roots, "/Volumes")
+	}
+	return roots
+}
+
+func hostPathAllowed(abs string) bool {
+	for _, base := range allowedHostRoots() {
 		if withinDir(base, abs) {
-			return abs, nil
+			return true
 		}
 	}
-	return "", fmt.Errorf("search root must be inside %s", strings.Join(allowed, " or "))
+	return false
 }
 
 func normalizeHostSearchKind(kind string) string {

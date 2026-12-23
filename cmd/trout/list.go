@@ -19,10 +19,24 @@ const (
 	viewTags
 )
 
+type tabKind int
+
+const (
+	tabEmail tabKind = iota
+	tabCoding
+	tabCalendar
+	tabOther
+	tabCount
+)
+
+var tabLabels = []string{"Email", "Coding", "Calendar", "Other"}
+
 type listModel struct {
 	store        *Store
 	cursor       int
+	tab          tabKind
 	view         listView
+	statusMsg    string
 	inputTitle   textinput.Model
 	inputDesc    textinput.Model
 	filterInput  textinput.Model
@@ -52,6 +66,7 @@ func newListModel(store *Store) listModel {
 
 	return listModel{
 		store:       store,
+		tab:         tabOther,
 		inputTitle:  ti,
 		inputDesc:   td,
 		filterInput: fi,
@@ -63,15 +78,34 @@ func (m listModel) Init() tea.Cmd {
 	return storeTick(false)
 }
 
-// visibleTasks returns the tasks matching the current filter query (all
-// tasks if no filter is set), searching title, description, and tags.
-func (m listModel) visibleTasks() []*Task {
-	if strings.TrimSpace(m.filterQuery) == "" {
-		return m.store.Tasks
+// taskInTab reports whether a task belongs in the active tab. Pending tasks
+// wait in Other until the daemon classifies them.
+func (m listModel) taskInTab(t *Task) bool {
+	c := effectiveCategory(t)
+	switch m.tab {
+	case tabEmail:
+		return c == CategoryEmail
+	case tabCoding:
+		return c == CategoryCoding
+	case tabCalendar:
+		return c == CategoryCalendar
+	default:
+		// Pending tasks wait here until the daemon's classifier moves them.
+		return c == CategoryOther || c == CategoryPending
 	}
-	q := strings.ToLower(m.filterQuery)
+}
+
+func (m listModel) visibleTasks() []*Task {
+	q := strings.ToLower(strings.TrimSpace(m.filterQuery))
 	var out []*Task
 	for _, t := range m.store.Tasks {
+		if !m.taskInTab(t) {
+			continue
+		}
+		if q == "" {
+			out = append(out, t)
+			continue
+		}
 		if strings.Contains(strings.ToLower(t.Title), q) ||
 			strings.Contains(strings.ToLower(t.Description), q) {
 			out = append(out, t)
@@ -92,6 +126,17 @@ func (m listModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+
+	case smeltAttachedMsg:
+		if msg.err != nil {
+			m.statusMsg = "smelt attach failed: " + msg.err.Error()
+		} else {
+			m.statusMsg = ""
+		}
+		if fresh, err := loadStore(); err == nil {
+			m.store = fresh
+		}
+		return m, storeTick(false)
 
 	case storeTickMsg:
 		anyProcessing := false
@@ -144,6 +189,18 @@ func (m listModel) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q", "ctrl+c":
 		return m, tea.Quit
+
+	case "1", "2", "3", "4":
+		m.tab = tabKind(int(msg.String()[0] - '1'))
+		m.cursor = 0
+
+	case "tab":
+		m.tab = (m.tab + 1) % tabCount
+		m.cursor = 0
+
+	case "shift+tab":
+		m.tab = (m.tab + tabCount - 1) % tabCount
+		m.cursor = 0
 
 	case "up", "k":
 		if m.cursor > 0 {
@@ -211,6 +268,12 @@ func (m listModel) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					task = t
 				}
 			}
+			// On the Coding tab, Enter attaches to the live smelt screen
+			// session instead of opening the normal task thread.
+			if m.tab == tabCoding && task.SmeltScreen != "" {
+				m.statusMsg = "Attaching to " + task.SmeltScreen + " — detach with Ctrl-A D"
+				return m, attachSmeltCmd(task)
+			}
 			detail := newDetailModel(m.store, task, m.width, m.height)
 			return detail, storeTick(task.Processing)
 		}
@@ -248,7 +311,12 @@ func (m listModel) updateAddDesc(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			strings.TrimSpace(m.inputTitle.Value()),
 			strings.TrimSpace(m.inputDesc.Value()),
 		)
-		m.cursor = len(m.visibleTasks()) - 1
+		// Show the new task immediately in Other while the daemon classifies it.
+		m.tab = tabOther
+		if n := len(m.visibleTasks()); n > 0 {
+			m.cursor = n - 1
+		}
+		m.statusMsg = "Task queued for classification"
 		m.view = viewList
 		return m, nil
 	case "ctrl+c":
@@ -329,6 +397,33 @@ func (m listModel) renderInput(header, input, help string) string {
 	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
 }
 
+func (m listModel) renderTabs() string {
+	counts := make([]int, tabCount)
+	for _, t := range m.store.Tasks {
+		c := effectiveCategory(t)
+		switch c {
+		case CategoryEmail:
+			counts[tabEmail]++
+		case CategoryCoding:
+			counts[tabCoding]++
+		case CategoryCalendar:
+			counts[tabCalendar]++
+		default:
+			counts[tabOther]++
+		}
+	}
+	var parts []string
+	for i, label := range tabLabels {
+		text := fmt.Sprintf("%d %s %d", i+1, label, counts[i])
+		if tabKind(i) == m.tab {
+			parts = append(parts, styleActiveTab.Render(text))
+		} else {
+			parts = append(parts, styleInactiveTab.Render(text))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
 func (m listModel) renderList() string {
 	tasks := m.visibleTasks()
 
@@ -336,9 +431,10 @@ func (m listModel) renderList() string {
 	if running, _ := isDaemonRunning(); running {
 		daemonStatus = "  " + styleUnreadDot.Render("●") + styleMuted.Render(" daemon")
 	}
-	header := styleTitle.Render("Tasks") + styleMuted.Render(fmt.Sprintf("  %d task(s)", len(tasks))) + daemonStatus
+	header := styleTitle.Render("Tasks") + daemonStatus
+	subheader := m.renderTabs()
 	if m.filterQuery != "" {
-		header += styleMuted.Render(fmt.Sprintf("  •  filter: %q", m.filterQuery))
+		subheader += styleMuted.Render(fmt.Sprintf("  •  filter: %q", m.filterQuery))
 	}
 
 	var rows []string
@@ -359,7 +455,11 @@ func (m listModel) renderList() string {
 		status := statusStyle(t.Status).Render(fmt.Sprintf("[%s]", statusLabel(t.Status)))
 		row := fmt.Sprintf("%s%-*s  %s", dot, m.width-22, title, status)
 
-		if t.Processing {
+		if effectiveCategory(t) == CategoryPending {
+			row += "  " + styleMuted.Render("· classifying")
+		} else if t.SmeltScreen != "" {
+			row += "  " + styleMuted.Render("· smelt")
+		} else if t.Processing {
 			row += "  " + styleActivity.Render(spinnerChar(m.spinnerFrame)+" "+truncate(t.CurrentActivity, 40))
 		} else if len(t.Tags) > 0 {
 			var chips []string
@@ -373,15 +473,25 @@ func (m listModel) renderList() string {
 	}
 
 	if len(rows) == 0 {
-		msg := "  No tasks yet. Press n to add one."
+		msg := "  No tasks in this tab."
+		if m.tab == tabOther {
+			msg = "  No uncategorised tasks. New tasks wait here until the classifier routes them."
+		}
 		if m.filterQuery != "" {
 			msg = "  No tasks match the filter."
 		}
 		rows = append(rows, styleMuted.Render(msg))
 	}
 
-	help := styleHelp.Render("n new  •  enter open  •  s cycle status  •  t tags  •  / filter  •  d delete  •  R reload  •  c config  •  q quit")
+	enterHelp := "enter open"
+	if m.tab == tabCoding {
+		enterHelp = "enter open/attach smelt"
+	}
+	help := styleHelp.Render("1-4/tab switch  •  n new  •  " + enterHelp + "  •  s status  •  t tags  •  / filter  •  d delete  •  R reload  •  c config  •  q quit")
+	if m.statusMsg != "" {
+		help += "\n" + styleActivity.Render(m.statusMsg)
+	}
 
-	content := header + "\n\n" + strings.Join(rows, "\n") + "\n\n" + help
+	content := header + "\n" + subheader + "\n\n" + strings.Join(rows, "\n") + "\n\n" + help
 	return lipgloss.NewStyle().Padding(1, 2).Render(content)
 }

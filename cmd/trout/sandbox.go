@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -57,11 +58,23 @@ var sandboxIgnoreFiles = map[string]bool{
 }
 
 type FileChange struct {
-	Path     string `json:"path"`   // slash-separated path relative to the workspace
+	Path     string `json:"path"`   // slash-separated path inside the sandbox
 	Status   string `json:"status"` // "added" | "modified" | "deleted"
 	BaseHash string `json:"base_hash,omitempty"`
 	NewHash  string `json:"new_hash,omitempty"`
 	Diff     string `json:"diff,omitempty"`
+
+	// Imported folders are approved back to their original location instead
+	// of the task's normal workspace. DestRoot is empty for normal changes,
+	// in which case DestPath/Path are applied to ChangeSet.SourceDir.
+	DestRoot string `json:"dest_root,omitempty"`
+	DestPath string `json:"dest_path,omitempty"`
+}
+
+// Import is a real folder staged inside the sandbox for the model to work on.
+type Import struct {
+	RelPath   string // sandbox-relative folder, e.g. "imported/my-project"
+	SourceDir string // absolute original folder on the host
 }
 
 type ChangeSet struct {
@@ -78,6 +91,7 @@ type Sandbox struct {
 	TaskID       string
 	SourceDir    string
 	Dir          string
+	imports      []Import
 	indexed      map[string]bool   // every file the workspace index contained
 	placeholders map[string]bool   // indexed files still represented by an empty stub
 	materialized map[string]bool   // files actually copied in at least once
@@ -125,42 +139,51 @@ func newSandbox(taskID, sourceDir string) (*Sandbox, error) {
 	return sb, nil
 }
 
-// index mirrors the directory structure with empty placeholder files.
+// index mirrors the workspace directory structure with empty placeholders.
 func (sb *Sandbox) index() error {
+	_, err := sb.indexTree(sb.SourceDir, "")
+	if err != nil {
+		return fmt.Errorf("index workspace: %w", err)
+	}
+	return nil
+}
+
+// indexTree adds sourceDir under sandbox prefix (empty for the base
+// workspace, "imported/<name>" for an imported folder).
+func (sb *Sandbox) indexTree(sourceDir, prefix string) (int, error) {
 	count := 0
-	err := filepath.WalkDir(sb.SourceDir, func(path string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(sourceDir, func(srcPath string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil // unreadable entries are simply not indexed
 		}
-		if path == sb.SourceDir {
+		if srcPath == sourceDir {
 			return nil
 		}
 		name := d.Name()
+		rel, err := filepath.Rel(sourceDir, srcPath)
+		if err != nil {
+			return nil
+		}
+		srcRel := filepath.ToSlash(rel)
+		globalRel := path.Join(prefix, srcRel)
+
 		if d.IsDir() {
 			if sandboxIgnoreDirs[name] {
 				return filepath.SkipDir
 			}
-			rel, err := filepath.Rel(sb.SourceDir, path)
-			if err == nil {
-				_ = os.MkdirAll(filepath.Join(sb.Dir, rel), 0755)
-			}
+			_ = os.MkdirAll(filepath.Join(sb.Dir, filepath.FromSlash(globalRel)), 0755)
 			return nil
 		}
 		if sandboxIgnoreFiles[name] || !d.Type().IsRegular() {
 			return nil
 		}
-		rel, err := filepath.Rel(sb.SourceDir, path)
-		if err != nil {
-			return nil
-		}
-		rel = filepath.ToSlash(rel)
-		if isSensitiveWorkspaceFile(path, rel) {
+		if isSensitiveWorkspaceFile(srcPath, srcRel) {
 			return nil
 		}
 		if count >= maxIndexedFiles {
 			return filepath.SkipAll
 		}
-		dst := filepath.Join(sb.Dir, filepath.FromSlash(rel))
+		dst := filepath.Join(sb.Dir, filepath.FromSlash(globalRel))
 		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 			return err
 		}
@@ -169,15 +192,12 @@ func (sb *Sandbox) index() error {
 			return err
 		}
 		f.Close()
-		sb.indexed[rel] = true
-		sb.placeholders[rel] = true
+		sb.indexed[globalRel] = true
+		sb.placeholders[globalRel] = true
 		count++
 		return nil
 	})
-	if err != nil {
-		return fmt.Errorf("index workspace: %w", err)
-	}
-	return nil
+	return count, err
 }
 
 // relPath returns the slash-separated path of abs inside the sandbox.
@@ -187,6 +207,105 @@ func (sb *Sandbox) relPath(abs string) (string, bool) {
 		return "", false
 	}
 	return filepath.ToSlash(rel), true
+}
+
+// sourceForRel maps a sandbox path to the real file that backs it. Imported
+// folders win over the base workspace prefix.
+func (sb *Sandbox) sourceForRel(rel string) (sourcePath, sourceRel string, err error) {
+	rel = filepath.ToSlash(rel)
+	for _, imp := range sb.imports {
+		if rel == imp.RelPath {
+			return imp.SourceDir, ".", nil
+		}
+		prefix := imp.RelPath + "/"
+		if strings.HasPrefix(rel, prefix) {
+			sub := strings.TrimPrefix(rel, prefix)
+			src, err := safeJoin(imp.SourceDir, sub)
+			return src, sub, err
+		}
+	}
+	src, err := safeJoin(sb.SourceDir, rel)
+	return src, rel, err
+}
+
+// ImportFolder validates and stages a real folder inside the sandbox.
+func (sb *Sandbox) ImportFolder(target, name string) (string, int, error) {
+	abs, err := normalizeImportFolder(target)
+	if err != nil {
+		return "", 0, err
+	}
+	return sb.importFolder(abs, name)
+}
+
+func (sb *Sandbox) importFolder(abs, name string) (string, int, error) {
+	if err := os.MkdirAll(filepath.Join(sb.Dir, "imported"), 0755); err != nil {
+		return "", 0, err
+	}
+	base, err := sanitizeImportName(name)
+	if err != nil {
+		return "", 0, err
+	}
+	if base == "" {
+		base = strings.TrimSpace(filepath.Base(abs))
+	}
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = "folder"
+	}
+	rel := path.Join("imported", base)
+	for n := 2; ; n++ {
+		if _, err := os.Lstat(filepath.Join(sb.Dir, filepath.FromSlash(rel))); os.IsNotExist(err) {
+			break
+		}
+		rel = path.Join("imported", fmt.Sprintf("%s-%d", base, n))
+	}
+	if err := os.MkdirAll(filepath.Join(sb.Dir, filepath.FromSlash(rel)), 0755); err != nil {
+		return "", 0, err
+	}
+	count, err := sb.indexTree(abs, rel)
+	if err != nil {
+		_ = os.RemoveAll(filepath.Join(sb.Dir, filepath.FromSlash(rel)))
+		return "", 0, err
+	}
+	sb.imports = append(sb.imports, Import{RelPath: rel, SourceDir: abs})
+	return rel, count, nil
+}
+
+func sanitizeImportName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", nil
+	}
+	if name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("invalid import name %q", name)
+	}
+	return name, nil
+}
+
+func normalizeImportFolder(target string) (string, error) {
+	if strings.TrimSpace(target) == "" {
+		return "", fmt.Errorf("path is required")
+	}
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("import folder: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%q is not a directory", abs)
+	}
+	if !hostPathAllowed(abs) {
+		return "", fmt.Errorf("import path must be inside %s", strings.Join(allowedHostRoots(), " or "))
+	}
+	if abs == dataPath("") || withinDir(sandboxesDir, abs) {
+		return "", fmt.Errorf("cannot import task-agent data or sandbox directories")
+	}
+	return abs, nil
 }
 
 // Materialize copies the real file at rel into the sandbox the first time the
@@ -207,7 +326,7 @@ func (sb *Sandbox) Materialize(rel string) error {
 	if !dstExists && sb.materialized[rel] {
 		return nil
 	}
-	src, err := safeJoin(sb.SourceDir, rel)
+	src, srcRel, err := sb.sourceForRel(rel)
 	if err != nil {
 		return err
 	}
@@ -223,7 +342,7 @@ func (sb *Sandbox) Materialize(rel string) error {
 		delete(sb.placeholders, rel)
 		return nil
 	}
-	if isSensitiveWorkspaceFile(src, rel) {
+	if isSensitiveWorkspaceFile(src, srcRel) {
 		return fmt.Errorf("BLOCKED: %q is sensitive — access denied", rel)
 	}
 	if h, err := hashFile(src); err == nil {
@@ -355,15 +474,6 @@ func hashFile(path string) (string, error) {
 // Diff compares the sandbox to the real workspace and returns the pending
 // change set, or nil when nothing changed.
 func (sb *Sandbox) Diff() (*ChangeSet, error) {
-	srcFiles, err := sandboxFiles(sb.SourceDir)
-	if err != nil {
-		return nil, err
-	}
-	sbFiles, err := sandboxFiles(sb.Dir)
-	if err != nil {
-		return nil, err
-	}
-
 	cs := &ChangeSet{
 		ID:         newID(),
 		SourceDir:  sb.SourceDir,
@@ -372,31 +482,70 @@ func (sb *Sandbox) Diff() (*ChangeSet, error) {
 		CreatedAt:  nowTime(),
 	}
 
+	if err := sb.diffTree(cs, "", "", sb.SourceDir, true); err != nil {
+		return nil, err
+	}
+	for _, imp := range sb.imports {
+		if err := sb.diffTree(cs, imp.RelPath, imp.SourceDir, imp.SourceDir, false); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(cs.Files) == 0 {
+		return nil, nil
+	}
+	sort.Slice(cs.Files, func(i, j int) bool { return cs.Files[i].Path < cs.Files[j].Path })
+	return cs, nil
+}
+
+// diffTree compares one source tree with its mirrored sandbox subtree.
+// skipImports is set for the base workspace so imported folders are not
+// reported twice.
+func (sb *Sandbox) diffTree(cs *ChangeSet, sbPrefix, destRoot, sourceDir string, skipImports bool) error {
+	srcFiles, err := sandboxFiles(sourceDir)
+	if err != nil {
+		return err
+	}
+	sandboxRoot := sb.Dir
+	if sbPrefix != "" {
+		sandboxRoot = filepath.Join(sb.Dir, filepath.FromSlash(sbPrefix))
+	}
+	sbFiles, err := sandboxFiles(sandboxRoot)
+	if err != nil {
+		return err
+	}
+
 	for rel, sbPath := range sbFiles {
+		global := path.Join(sbPrefix, rel)
+		if skipImports && sb.isImported(global) {
+			continue
+		}
 		// An untouched placeholder is not a change; it just marks the file in
 		// the sandbox's directory tree.
-		if sb.placeholders[rel] {
+		if sb.placeholders[global] {
 			continue
 		}
 		srcPath, inSource := srcFiles[rel]
 		newHash, err := hashFile(sbPath)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if !inSource {
 			cs.Files = append(cs.Files, FileChange{
-				Path:    rel,
-				Status:  "added",
-				NewHash: newHash,
-				Diff:    fileDiff(rel, "", sbPath, "added"),
+				Path:     global,
+				Status:   "added",
+				NewHash:  newHash,
+				DestRoot: destRoot,
+				DestPath: rel,
+				Diff:     fileDiff(global, "", sbPath, "added"),
 			})
 			continue
 		}
 		oldHash, err := hashFile(srcPath)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		baseHash := sb.baseHashes[rel]
+		baseHash := sb.baseHashes[global]
 		if baseHash == "" {
 			baseHash = oldHash
 		}
@@ -407,45 +556,58 @@ func (sb *Sandbox) Diff() (*ChangeSet, error) {
 			continue
 		}
 		cs.Files = append(cs.Files, FileChange{
-			Path:     rel,
+			Path:     global,
 			Status:   "modified",
 			BaseHash: baseHash,
 			NewHash:  newHash,
-			Diff:     fileDiff(rel, srcPath, sbPath, "modified"),
+			DestRoot: destRoot,
+			DestPath: rel,
+			Diff:     fileDiff(global, srcPath, sbPath, "modified"),
 		})
 	}
 
 	for rel, srcPath := range srcFiles {
+		global := path.Join(sbPrefix, rel)
 		if _, ok := sbFiles[rel]; ok {
+			continue
+		}
+		if skipImports && sb.isImported(global) {
 			continue
 		}
 		// Only indexed files were ever represented in the sandbox; anything
 		// we deliberately skipped (build output, VCS metadata) cannot be a
 		// deletion just because it isn't mirrored.
-		if !sb.indexed[rel] {
+		if !sb.indexed[global] {
 			continue
 		}
 		oldHash, err := hashFile(srcPath)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		baseHash := sb.baseHashes[rel]
+		baseHash := sb.baseHashes[global]
 		if baseHash == "" {
 			baseHash = oldHash
 		}
 		cs.Files = append(cs.Files, FileChange{
-			Path:     rel,
+			Path:     global,
 			Status:   "deleted",
 			BaseHash: baseHash,
-			Diff:     fileDiff(rel, srcPath, "", "deleted"),
+			DestRoot: destRoot,
+			DestPath: rel,
+			Diff:     fileDiff(global, srcPath, "", "deleted"),
 		})
 	}
+	return nil
+}
 
-	if len(cs.Files) == 0 {
-		return nil, nil
+func (sb *Sandbox) isImported(rel string) bool {
+	rel = filepath.ToSlash(rel)
+	for _, imp := range sb.imports {
+		if rel == imp.RelPath || strings.HasPrefix(rel, imp.RelPath+"/") {
+			return true
+		}
 	}
-	sort.Slice(cs.Files, func(i, j int) bool { return cs.Files[i].Path < cs.Files[j].Path })
-	return cs, nil
+	return false
 }
 
 // fileDiff renders a capped unified diff. It uses the system diff(1) because
@@ -534,15 +696,24 @@ func ApplyChangeSet(cs *ChangeSet) error {
 		if err != nil {
 			return err
 		}
-		dst, err := safeJoin(cs.SourceDir, ch.Path)
+		destRoot := ch.DestRoot
+		if destRoot == "" {
+			destRoot = cs.SourceDir
+		}
+		destRel := ch.DestPath
+		if destRel == "" {
+			destRel = ch.Path
+		}
+		dst, err := safeJoin(destRoot, destRel)
 		if err != nil {
 			return err
 		}
 		// A symlink in the workspace could redirect an otherwise in-bounds
 		// path outside. Approvals must respect the resolved destination.
 		resolvedDst, err := resolveSymlinks(dst)
-		if err != nil || !withinDir(cs.SourceDir, resolvedDst) {
-			return fmt.Errorf("conflict: %s resolves outside the workspace", ch.Path)
+		resolvedDestRoot, rootErr := resolveSymlinks(destRoot)
+		if err != nil || rootErr != nil || !withinDir(resolvedDestRoot, resolvedDst) {
+			return fmt.Errorf("conflict: %s resolves outside the target folder", ch.Path)
 		}
 		dst = resolvedDst
 		if ch.Status == "added" {

@@ -44,7 +44,7 @@ func TestSandboxIndexesAndMaterializesOnRead(t *testing.T) {
 		t.Fatalf("build folder should not be mirrored into sandbox")
 	}
 
-	exec := newSandboxExecutor(sb)
+	exec := newSandboxExecutor(sb, CategoryOther)
 	got, err := exec.readFile("a.txt")
 	if err != nil {
 		t.Fatalf("readFile: %v", err)
@@ -68,7 +68,7 @@ func TestSandboxDiffAndApply(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSandbox: %v", err)
 	}
-	exec := newSandboxExecutor(sb)
+	exec := newSandboxExecutor(sb, CategoryOther)
 	if _, err := exec.writeFile("modify.txt", "new"); err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestDiffIgnoresHostEditToUntouchedMaterializedFile(t *testing.T) {
 		t.Fatalf("newSandbox: %v", err)
 	}
 	defer sb.Discard()
-	exec := newSandboxExecutor(sb)
+	exec := newSandboxExecutor(sb, CategoryOther)
 	if _, err := exec.readFile("a.txt"); err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestApplyChangeSetRefusesOnHostConflict(t *testing.T) {
 		t.Fatalf("newSandbox: %v", err)
 	}
 	defer sb.Discard()
-	exec := newSandboxExecutor(sb)
+	exec := newSandboxExecutor(sb, CategoryOther)
 	if _, err := exec.writeFile("a.txt", "sandbox version"); err != nil {
 		t.Fatal(err)
 	}
@@ -199,6 +199,131 @@ func TestSandboxSkipsSensitiveFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(sb.Dir, "main.go")); err != nil {
 		t.Errorf("regular source file missing from sandbox: %v", err)
+	}
+}
+
+func TestImportFolderMaterializesEditsAndAppliesBack(t *testing.T) {
+	withTempSandboxes(t)
+	base := t.TempDir()
+	writeTestFile(t, filepath.Join(base, "workspace.txt"), "base")
+
+	target := t.TempDir()
+	writeTestFile(t, filepath.Join(target, "main.go"), "package main // old")
+	writeTestFile(t, filepath.Join(target, "sub", "data.txt"), "data")
+
+	sb, err := newSandbox("task-import", base)
+	if err != nil {
+		t.Fatalf("newSandbox: %v", err)
+	}
+	defer sb.Discard()
+
+	rel, count, err := sb.importFolder(target, "")
+	if err != nil {
+		t.Fatalf("importFolder: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("imported %d files, want 2", count)
+	}
+	wantRel := filepath.ToSlash(filepath.Join("imported", filepath.Base(target)))
+	if rel != wantRel {
+		t.Fatalf("import path = %q, want %q", rel, wantRel)
+	}
+
+	exec := newSandboxExecutor(sb, CategoryOther)
+	got, err := exec.readFile(rel + "/main.go")
+	if err != nil {
+		t.Fatalf("read imported file: %v", err)
+	}
+	if got != "package main // old" {
+		t.Fatalf("read imported file = %q", got)
+	}
+	if _, err := exec.writeFile(rel+"/main.go", "package main // new"); err != nil {
+		t.Fatalf("write imported file: %v", err)
+	}
+
+	cs, err := sb.Diff()
+	if err != nil || cs == nil {
+		t.Fatalf("Diff: %v, %+v", err, cs)
+	}
+	var change *FileChange
+	for i := range cs.Files {
+		if cs.Files[i].Path == rel+"/main.go" {
+			change = &cs.Files[i]
+		}
+	}
+	if change == nil {
+		t.Fatalf("import change missing: %+v", cs.Files)
+	}
+	if change.DestRoot != target || change.DestPath != "main.go" {
+		t.Fatalf("wrong destination: %+v", change)
+	}
+
+	if err := ApplyChangeSet(cs); err != nil {
+		t.Fatalf("ApplyChangeSet: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(target, "main.go")); string(got) != "package main // new" {
+		t.Fatalf("target not updated: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(base, rel)); !os.IsNotExist(err) {
+		t.Fatalf("import was incorrectly applied to the base workspace")
+	}
+}
+
+func TestImportFolderUsesUniqueNames(t *testing.T) {
+	withTempSandboxes(t)
+	base := t.TempDir()
+	target := t.TempDir()
+	writeTestFile(t, filepath.Join(target, "a.txt"), "a")
+
+	sb, err := newSandbox("task-import-name", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Discard()
+
+	first, _, err := sb.importFolder(target, "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := sb.importFolder(target, "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != "imported/project" || second != "imported/project-2" {
+		t.Fatalf("unexpected import paths: %q, %q", first, second)
+	}
+}
+
+func TestImportFolderSkipsSensitiveFiles(t *testing.T) {
+	withTempSandboxes(t)
+	base := t.TempDir()
+	target := t.TempDir()
+	writeTestFile(t, filepath.Join(target, ".env"), "SECRET=1")
+	writeTestFile(t, filepath.Join(target, "main.go"), "package main")
+
+	sb, err := newSandbox("task-import-sensitive", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Discard()
+	rel, _, err := sb.importFolder(target, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.MaterializeAll(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(sb.Dir, filepath.FromSlash(rel), ".env")); !os.IsNotExist(err) {
+		t.Fatal("sensitive file entered the imported folder")
+	}
+	if _, err := os.Stat(filepath.Join(sb.Dir, filepath.FromSlash(rel), "main.go")); err != nil {
+		t.Fatalf("regular imported file missing: %v", err)
+	}
+}
+
+func TestNormalizeImportFolderRejectsOutsideRoots(t *testing.T) {
+	if _, err := normalizeImportFolder("/etc"); err == nil {
+		t.Fatal("expected /etc import to be rejected")
 	}
 }
 

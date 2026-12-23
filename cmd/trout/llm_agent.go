@@ -6,18 +6,47 @@ import (
 	"strings"
 )
 
-const maxToolRounds = 12
+// repeatedToolCallLimit stops a run when the model keeps issuing the exact
+// same tool call. There is no fixed round limit: a long but productive run is
+// allowed to continue, while a stuck loop is cut off quickly.
+const repeatedToolCallLimit = 3
+
+type repeatedToolCallTracker struct {
+	counts map[string]int
+}
+
+func newRepeatedToolCallTracker() *repeatedToolCallTracker {
+	return &repeatedToolCallTracker{counts: map[string]int{}}
+}
+
+// Repeated records a tool call and reports whether it has now been issued
+// repeatedToolCallLimit times.
+func (t *repeatedToolCallTracker) Repeated(name string, input map[string]any) bool {
+	key := toolCacheKey(name, input)
+	t.counts[key]++
+	return t.counts[key] >= repeatedToolCallLimit
+}
+
+func repeatedToolCallMessage(name string, input map[string]any) string {
+	data, _ := json.Marshal(input)
+	return fmt.Sprintf(
+		"Agent stopped: repeated the same tool call %d times — %s %s",
+		repeatedToolCallLimit, name, truncate(string(data), 200),
+	)
+}
 
 // ── tool schemas ──────────────────────────────────────────────────────────────
 
 // toolSchema is the JSON Schema for a single tool parameter object.
 // Both Claude (input_schema) and OpenAI (parameters) use the same schema structure.
-var toolSchemas = []struct {
+type toolSchema struct {
 	Name        string
 	Description string
 	Properties  map[string]any
 	Required    []string
-}{
+}
+
+var toolSchemas = []toolSchema{
 	{
 		Name:        "read_file",
 		Description: "Read a file from the workspace.",
@@ -69,6 +98,15 @@ var toolSchemas = []struct {
 			"max_results": map[string]any{"type": "integer", "description": "Maximum matches, default 20, cap 100."},
 		},
 		Required: []string{"query"},
+	},
+	{
+		Name:        "import_folder",
+		Description: "Copy a real folder into the sandbox workspace so you can read, edit, and run commands in it. Use search_files first to find the path. Approved changes are written back to the original folder.",
+		Properties: map[string]any{
+			"path": map[string]any{"type": "string", "description": "Absolute path of the folder to import. Must be inside your home directory or /Volumes."},
+			"name": map[string]any{"type": "string", "description": "Optional folder name inside the sandbox. Defaults to the original folder name."},
+		},
+		Required: []string{"path"},
 	},
 	{
 		Name:        "web_search",
@@ -124,19 +162,44 @@ var toolSchemas = []struct {
 	},
 }
 
+// toolSchemasForCategory returns only the tools the current agent category is
+// allowed to use. Executor.Dispatch enforces the same allowlist separately.
+func toolSchemasForCategory(category Category) []toolSchema {
+	allowed := make([]toolSchema, 0, len(toolSchemas))
+	for _, s := range toolSchemas {
+		if toolAllowedForCategory(category, s.Name) {
+			allowed = append(allowed, s)
+		}
+	}
+	return allowed
+}
+
 // ── system prompt ─────────────────────────────────────────────────────────────
 
-func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string) string {
+func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category Category) string {
 	var b strings.Builder
-	b.WriteString("You are a task agent. Use tools to act — don't just describe what you'd do. ")
-	fmt.Fprintf(&b, "Sandbox workspace: %s\n\n", workspace)
+	b.WriteString("You are a task agent. ")
+	fmt.Fprintf(&b, "Sandbox workspace: %s\n", workspace)
+	fmt.Fprintf(&b, "Task category: %s\n\n", categoryLabel(category))
 
-	b.WriteString("You are isolated in a sandbox. You may edit files and run commands freely here; nothing you change reaches the real workspace until the user approves the diff. ")
-	b.WriteString("Rules: gather info via tools before answering, don't guess. ")
-	b.WriteString("For code tasks, create_directory(\"projects/<name>\") then write files inside it. ")
-	b.WriteString("Paths outside the workspace are blocked — adjust and continue. ")
-	b.WriteString("search_files can locate file and directory names on the real computer, but it is read-only and does not grant access to their contents; use it to find a project folder, then tell the user the path. ")
-	b.WriteString("After a calendar action, report the event title, time, Meet link, and invitees.\n\n")
+	switch category {
+	case CategoryEmail:
+		b.WriteString("You are the email agent. You have no tools in this scope: do not search or read files, inspect the host, run commands, browse, or touch the calendar. ")
+		b.WriteString("Work only from the task text below and write a reviewable reply draft. ")
+		b.WriteString("If information is missing, say so in the draft instead of trying to look it up.\n\n")
+	case CategoryCalendar:
+		b.WriteString("You are the calendar agent. You may use only the calendar tools. ")
+		b.WriteString("File searches, file reads/writes, host searches, shell commands, imports, and web tools are out of scope and will be blocked. ")
+		b.WriteString("List events before changing them, and after a calendar action report the event title, time, Meet link, and invitees.\n\n")
+	case CategoryPending:
+		b.WriteString("This task has not been classified. Do not call any tools until classification succeeds.\n\n")
+	default:
+		b.WriteString("You are isolated in a sandbox. You may edit files and run commands freely here; nothing you change reaches the real workspace until the user approves the diff. ")
+		b.WriteString("Rules: gather info via tools before answering, don't guess. ")
+		b.WriteString("For code tasks, create_directory(\"projects/<name>\") then write files inside it. ")
+		b.WriteString("Paths outside the workspace are blocked — adjust and continue. ")
+		b.WriteString("search_files locates file and directory names on the real computer. To work on a folder it finds, call import_folder with that path: the folder is staged under imported/<name> in the sandbox, where read_file, write_file, list_files, and run_command can use it. Approved changes are written back to the original folder.\n\n")
+	}
 
 	b.WriteString("**Current task:**\n")
 	fmt.Fprintf(&b, "Title: %s\n", task.Title)
@@ -144,14 +207,26 @@ func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string) string {
 		fmt.Fprintf(&b, "Description: %s\n", task.Description)
 	}
 	fmt.Fprintf(&b, "Status: %s\n\n", statusLabel(task.Status))
-	b.WriteString("Complete the task using tools, then write a clear summary. ")
-	b.WriteString("List any files you wrote at the end, in this exact block:\n")
-	b.WriteString("<!-- task-agent-files\nprojects/my-project/main.go\n-->\n")
 
-	if cfg.EmailMode != EmailModeSummaryOnly {
+	if category == CategoryEmail {
+		b.WriteString("Write a clear summary, then include the required reply draft block below. Do not claim to have inspected files or run commands.\n")
+	} else {
+		b.WriteString("Complete the task using tools, then write a clear summary. ")
+		if category == CategoryCalendar {
+			b.WriteString("Do not list files or claim filesystem changes.\n")
+		} else {
+			b.WriteString("List any files you wrote at the end, in this exact block:\n")
+			b.WriteString("<!-- task-agent-files\nprojects/my-project/main.go\n-->\n")
+		}
+	}
+
+	if cfg.EmailMode != EmailModeSummaryOnly || category == CategoryEmail {
 		sender := emailSender(task)
-		if sender != "" {
-			fmt.Fprintf(&b, "\nThis task came from an email — you MUST reply to %s, subject \"Re: %s\". ", sender, task.Title)
+		if category == CategoryEmail || sender != "" {
+			if sender == "" {
+				sender = "the original sender"
+			}
+			fmt.Fprintf(&b, "\nThis is an email task — you MUST reply to %s, subject \"Re: %s\". ", sender, task.Title)
 			b.WriteString("Append the draft in this exact block:\n")
 		} else {
 			b.WriteString("\nIf this task needs an email reply, append a draft in this exact block:\n")
@@ -171,6 +246,9 @@ func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string) string {
 // callLLMLoop runs the full agentic loop: tool calls → execute → results → repeat.
 // Returns the final text response and any files the agent wrote.
 func callLLMLoop(cfg *Config, task *Task, exec *Executor) (string, []string, error) {
+	if exec.category == "" || exec.category == CategoryPending {
+		return "", nil, fmt.Errorf("task must be classified before tools can run")
+	}
 	switch cfg.Provider {
 	case "claude":
 		return claudeAgentLoop(cfg, task, exec)
@@ -205,7 +283,7 @@ type claudeMsg struct {
 }
 
 func claudeAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string, error) {
-	system := buildAgentSystemPrompt(cfg, task, exec.workspace)
+	system := buildAgentSystemPrompt(cfg, task, exec.workspace, exec.category)
 
 	// seed conversation from prior comments
 	var messages []claudeMsg
@@ -213,9 +291,9 @@ func claudeAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 		messages = append(messages, claudeMsg{Role: m.Role, Content: m.Content})
 	}
 
-	// build tool definitions for Claude
+	// build tool definitions for Claude, limited to this category's scope
 	var tools []any
-	for _, s := range toolSchemas {
+	for _, s := range toolSchemasForCategory(exec.category) {
 		tools = append(tools, map[string]any{
 			"name":         s.Name,
 			"description":  s.Description,
@@ -223,13 +301,16 @@ func claudeAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 		})
 	}
 
-	for round := 0; round < maxToolRounds; round++ {
+	tracker := newRepeatedToolCallTracker()
+	for {
 		reqBody := map[string]any{
 			"model":      cfg.Model,
 			"max_tokens": 4096,
 			"system":     system,
-			"tools":      tools,
 			"messages":   messages,
+		}
+		if len(tools) > 0 {
+			reqBody["tools"] = tools
 		}
 		body, _ := json.Marshal(reqBody)
 
@@ -296,6 +377,9 @@ func claudeAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 		for _, tc := range toolCalls {
 			var inputMap map[string]any
 			json.Unmarshal(tc.Input, &inputMap)
+			if tracker.Repeated(tc.Name, inputMap) {
+				return repeatedToolCallMessage(tc.Name, inputMap), nil, nil
+			}
 
 			result, err := exec.Dispatch(tc.Name, inputMap)
 			isErr := err != nil
@@ -312,8 +396,6 @@ func claudeAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 		}
 		messages = append(messages, claudeMsg{Role: "user", Content: resultBlocks})
 	}
-
-	return "Agent reached maximum tool-use rounds without finishing.", nil, nil
 }
 
 // ── OpenAI-compatible agent loop ─────────────────────────────────────────────
@@ -337,7 +419,7 @@ type oaiToolCall struct {
 
 func openaiAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string, error) {
 	baseURL := openaiBaseURL(cfg)
-	system := buildAgentSystemPrompt(cfg, task, exec.workspace)
+	system := buildAgentSystemPrompt(cfg, task, exec.workspace, exec.category)
 
 	// seed with system + conversation history
 	messages := []openAIMsg{{Role: "system", Content: system}}
@@ -345,9 +427,9 @@ func openaiAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 		messages = append(messages, openAIMsg{Role: m.Role, Content: m.Content})
 	}
 
-	// build OpenAI-format tools
+	// build OpenAI-format tools, limited to this category's scope
 	var tools []any
-	for _, s := range toolSchemas {
+	for _, s := range toolSchemasForCategory(exec.category) {
 		tools = append(tools, map[string]any{
 			"type": "function",
 			"function": map[string]any{
@@ -358,11 +440,14 @@ func openaiAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 		})
 	}
 
-	for round := 0; round < maxToolRounds; round++ {
+	tracker := newRepeatedToolCallTracker()
+	for {
 		reqBody := map[string]any{
 			"model":    cfg.Model,
-			"tools":    tools,
 			"messages": messages,
+		}
+		if len(tools) > 0 {
+			reqBody["tools"] = tools
 		}
 		body, _ := json.Marshal(reqBody)
 
@@ -410,6 +495,9 @@ func openaiAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 		for _, tc := range choice.Message.ToolCalls {
 			var inputMap map[string]any
 			json.Unmarshal([]byte(tc.Function.Arguments), &inputMap)
+			if tracker.Repeated(tc.Function.Name, inputMap) {
+				return repeatedToolCallMessage(tc.Function.Name, inputMap), nil, nil
+			}
 
 			result, err := exec.Dispatch(tc.Function.Name, inputMap)
 			content := result
@@ -424,8 +512,6 @@ func openaiAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 			})
 		}
 	}
-
-	return "Agent reached maximum tool-use rounds without finishing.", nil, nil
 }
 
 func openaiBaseURL(cfg *Config) string {

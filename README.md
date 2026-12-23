@@ -7,27 +7,38 @@ A terminal task manager with an AI agent backend. Create tasks, chat with an AI 
 ## Features
 
 - **Task list** — add, delete, cycle status (todo → in progress → done)
+- **Category tabs** — Email, Coding, Calendar, and Other; every task is classified before tools can run
 - **Chat threads** — each task has a comment thread; reply to the agent and it responds
 - **Unread dot** — `●` indicator on tasks with new agent responses
-- **AI agent** — reads your task, uses tools, posts a summary
+- **Scoped agents** — email agents can only draft replies; calendar agents can only use calendar tools
+- **Coding delegation** — coding tasks run in a detachable smelt TUI inside `screen`
 - **File viewer** — agent-written files are linked in the thread; browse and view them in-TUI
-- **Background daemon** — two modes: nightly at 23:00, or responsive (every 5 min)
+- **Sandboxed changes** — edits and commands run in a private mirror; review and approve diffs before they touch the real workspace
+- **Background daemon** — three modes: nightly at 23:00, responsive (every 5 min), or instant (every 5s)
 - **Gmail polling** — inbox is polled for new emails; each one becomes a task automatically
 - **Email replies** — three modes: summary only / draft for approval / auto-send
-- **Google Calendar** — agent can list and create calendar events
+- **Google Calendar** — list, create, and update events, plus an 8am daily overview task
 - **Web search** — agent searches Google and reads full page content (via [Flounder](https://github.com/ByteTheBait/Flounder))
 - **Multi-provider** — Claude, Gemini, Groq, or any local model (Ollama, LM Studio, etc.)
 
 ## Installation
 
 ```bash
-git clone https://github.com/ByteTheBait/trout
-cd trout
-go build -o trout .
+git clone https://github.com/Pkill-MyDaemons/task-agent
+cd task-agent
+go build -o trout ./cmd/trout
 ./trout
 ```
 
 Requires Go 1.21+.
+
+The app lives under `cmd/trout/`, with reusable pieces such as the background
+smelt/screen launcher under `internal/`.
+
+Optional runtime dependencies:
+
+- [`smelt`](https://github.com/leonardcser/smelt) and `screen` for Coding-tab delegation
+- MXC (`mxc-exec-mac` on macOS) for sandboxed shell commands
 
 ## Usage
 
@@ -37,8 +48,10 @@ Requires Go 1.21+.
 
 | Key | Action |
 |-----|--------|
+| `1`-`4` | Switch tab: Email, Coding, Calendar, Other |
+| `tab` / `shift+tab` | Next / previous tab |
 | `n` | New task |
-| `enter` | Open task thread |
+| `enter` | Open task thread; on Coding, attach to the live smelt screen |
 | `s` | Cycle task status |
 | `d` | Delete task |
 | `R` | Reload tasks from disk |
@@ -69,7 +82,7 @@ Requires Go 1.21+.
 
 ### Config (`c` from task list)
 
-- **Daemon mode** — `nightly` (runs at set time) or `responsive` (every 5 min on new replies)
+- **Daemon mode** — `nightly` (runs at set time), `responsive` (every 5 min), or `instant` (every 5s)
 - **Run at** — time for nightly mode, format `HH:MM`
 - **Provider** — `claude`, `gemini`, `groq`, `local`
 - **Model** — model name for the selected provider
@@ -90,7 +103,7 @@ The daemon re-execs the binary in the background and saves its PID to `~/.trout/
 
 ## AI Agent
 
-The agent runs an agentic loop (up to 12 tool-call rounds) with these tools:
+The agent runs an agentic loop with these tools. The loop stops if the model repeats the same tool call three times.
 
 | Tool | Description |
 |------|-------------|
@@ -100,22 +113,42 @@ The agent runs an agentic loop (up to 12 tool-call rounds) with these tools:
 | `list_files` | List files at a path |
 | `create_directory` | Create a directory |
 | `search_files` | Find file/directory names on the real computer (read-only) |
+| `import_folder` | Stage a real folder under `imported/<name>` in the sandbox |
 | `web_search` | Search Google and return titles, URLs, and snippets |
 | `fetch_page` | Fetch any URL and return its text content |
 | `list_calendar_events` | List upcoming Google Calendar events |
 | `create_calendar_event` | Create a new Google Calendar event |
+| `update_calendar_event` | Update an existing Google Calendar event |
 
 `web_search` and `fetch_page` require the [flounder](https://github.com/ByteTheBait/flounder) server to be running on `localhost:8000`.
 
 **Sandbox & approval:** Each agent run gets a private lazy mirror of the work dir (build/dependency folders are skipped, and sensitive files such as `.ssh`, `.env`, credentials, and API-key configs never enter it). The model can edit and run commands freely inside that sandbox; shell commands run under [MXC](https://github.com/microsoft/mxc) with only the sandbox mounted read-write (network stays available). When the run finishes, the task shows the changed files and diffs with `a` to approve (copy into the real work dir) or `x` to reject. Nothing reaches the real workspace before approval.
 
+To work on a folder outside the workspace, `search_files` locates it and `import_folder` stages it under `imported/<name>` in the sandbox. Approved edits are written back to the original folder.
+
 **Project convention:** The agent creates `projects/<name>/` inside the workspace for code.
+
+## Tabs, classification and coding delegation
+
+New tasks are classified by the configured model into **Email**, **Coding**, **Calendar**, or **Other**. The task waits in Other while classification runs, then moves to its tab. Classification must succeed before any tool can run; if it fails, the task is blocked and reports the error.
+
+- **Email** — Gmail-polled tasks go here directly. Every email task is required to produce a reply draft, even in summary-only mode.
+- **Coding** — the daemon starts a smelt session inside a detached `screen` server, with the target project as its working directory. Press `enter` on the Coding tab to attach to the live smelt TUI (works while it is still running). Detach with `Ctrl-A D` to return to trout. This is intentionally a background smelt TUI rather than `smelt --headless`, because a headless smelt holds the session lock and cannot be resumed concurrently.
+- **Calendar** — calendar tasks plus a daily overview task created at 8am local time (or when the daemon next starts after 8am).
+- **Other** — everything else, including tasks waiting for classification.
+
+Tool access is scoped by category and enforced both in the tool schemas sent to the model and again in the executor:
+
+- **Email** — no tools. Email agents only produce a reviewable reply draft and cannot search or read files, run commands, browse, or use calendar tools.
+- **Calendar** — only the three calendar tools. File, host-search, shell, import, and web tools are blocked.
+- **Coding** — delegated to smelt. If trout's executor is used as a fallback, it may use file, shell, search, web, and import tools, but not calendar tools.
+- **Other** — the full toolset.
 
 ## Email integration
 
 Set **Email mode** in config:
 
-- **Summary only** — agent posts a summary comment, no draft generated
+- **Summary only** — agent posts a summary; email tasks still include a reviewable reply draft, and nothing is sent automatically
 - **Draft + wait** — agent drafts a reply; press `y` to send or `n` to edit before sending
 - **Auto send** — agent drafts and sends immediately
 
@@ -129,7 +162,7 @@ Configure host, port, from address, and credentials. Port 465 uses implicit TLS;
 
 ## Google Calendar
 
-Requires Gmail OAuth to be set up (the Calendar scope is requested at the same time). Once authenticated, the agent can read your upcoming events and create new ones.
+Requires Gmail OAuth to be set up (the Calendar scope is requested at the same time). Once authenticated, the agent can list, create, and update events. The daemon also creates one daily overview task at 8am local time (or at the next daemon start after 8am).
 
 ## Data storage
 
@@ -139,10 +172,14 @@ All data lives in `~/.trout/`:
 |------|----------|
 | `tasks.json` | All tasks and comment threads |
 | `config.json` | Settings (API keys, SMTP, etc.) — mode `0600` |
-| `daemon.pid` | PID of the running daemon |
+| `daemon.pid` / `daemon.lock` | Running daemon state |
 | `daemon.log` | Daemon activity log |
 | `gmail_seen.json` | Gmail message IDs already processed |
+| `calendar_digest.json` | Date of the last 8am calendar overview |
+| `oauth_token.json` | Gmail/Calendar OAuth token |
 | `projects/` | Default agent workspace |
+| `sandboxes/` | Per-task sandbox mirrors and pending diffs |
+| `smelt/` | Prompts and session metadata for delegated coding tasks |
 
 ## Providers
 

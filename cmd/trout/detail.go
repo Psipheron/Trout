@@ -573,9 +573,13 @@ func renderChangeSet(cs *ChangeSet) string {
 		case "deleted":
 			marker, color = "D", colorInProg
 		}
+		label := ch.Path
+		if ch.DestRoot != "" {
+			label += styleMuted.Render(" → " + filepath.Join(ch.DestRoot, ch.DestPath))
+		}
 		rows = append(rows, "  "+
 			lipgloss.NewStyle().Foreground(color).Bold(true).Render(marker)+
-			" "+ch.Path)
+			" "+label)
 	}
 
 	var title string

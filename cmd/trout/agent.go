@@ -60,6 +60,44 @@ func processTask(cfg *Config, task *Task, store *Store) {
 		return
 	}
 
+	// Classify newly created tasks (and old tasks with no category) before
+	// deciding whether this is an email, calendar, coding, or general task.
+	// A failed classification blocks the run: no tool may execute until the
+	// request has a resolved category.
+	if effectiveCategory(task) == CategoryPending {
+		category, projectPath, err := classifyTask(cfg, task)
+		if err != nil {
+			daemonLog("classify task %s: %v", task.ID, err)
+			store.addComment(task.ID, "agent",
+				fmt.Sprintf("*Could not classify this request, so no tools were run. Reply to retry classification.*\n\n`%s`", err),
+				nil, nil)
+			return
+		}
+		if fresh := store.setCategory(task.ID, category, projectPath); fresh != nil {
+			task = fresh
+		} else {
+			task.Category = category
+			task.ProjectPath = projectPath
+		}
+	}
+	if effectiveCategory(task) == CategoryPending {
+		store.addComment(task.ID, "agent",
+			"*This task still has no category; no tools were run. Reply to retry classification.*",
+			nil, nil)
+		return
+	}
+
+	if effectiveCategory(task) == CategoryCoding {
+		if task.SmeltScreen != "" && screenSessionExists(task.SmeltScreen) {
+			store.addComment(task.ID, "agent",
+				fmt.Sprintf("*This coding task is already running in smelt (`%s`). Press enter on the Coding tab to attach and steer it.*", task.SmeltScreen),
+				nil, nil)
+			return
+		}
+		delegateCodingTask(cfg, task, store)
+		return
+	}
+
 	workspace := cfg.WorkDir
 	if workspace == "" {
 		workspace = defaultWorkspace()
@@ -71,7 +109,7 @@ func processTask(cfg *Config, task *Task, store *Store) {
 			fmt.Sprintf("*Could not set up sandbox: %s*", err), nil, nil)
 		return
 	}
-	exec := newSandboxExecutor(sandbox)
+	exec := newSandboxExecutor(sandbox, effectiveCategory(task))
 	exec.cfg = cfg
 
 	store.setProcessing(task.ID, true)
@@ -91,6 +129,17 @@ func processTask(cfg *Config, task *Task, store *Store) {
 	// Strip file links block (already handled by callLLMLoop / parseAgentResponse)
 	body, emailDraft := parseEmailDraft(raw)
 	applyReplyContext(task, emailDraft)
+
+	// Email tasks always get a reply draft, even when the main response forgot
+	// the block or email mode is summary-only.
+	if effectiveCategory(task) == CategoryEmail && emailDraft == nil {
+		generated, genErr := generateRequiredEmailDraft(cfg, task)
+		if genErr != nil {
+			body += fmt.Sprintf("\n\n*Email task: could not generate the mandatory reply draft: %s*", genErr)
+		} else {
+			emailDraft = generated
+		}
+	}
 
 	// Mode 3: auto-send immediately
 	if emailDraft != nil && cfg.EmailMode == EmailModeAutoSend {

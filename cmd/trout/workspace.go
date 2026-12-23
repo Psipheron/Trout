@@ -38,6 +38,7 @@ var dangerousCmds = []string{
 // Executor runs tools inside the workspace with security checks.
 type Executor struct {
 	workspace string
+	category  Category // tool scope for this run; never leave pending for a run
 	written   []string // files written this session
 	cfg       *Config
 	sandbox   *Sandbox // non-nil when tools run against a lazy sandbox
@@ -79,13 +80,14 @@ func newExecutor(workspace string) (*Executor, error) {
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		abs = resolved
 	}
-	return &Executor{workspace: abs, toolCache: map[string]string{}}, nil
+	return &Executor{workspace: abs, category: CategoryOther, toolCache: map[string]string{}}, nil
 }
 
 // newSandboxExecutor returns an Executor rooted at an already-indexed sandbox.
-func newSandboxExecutor(sb *Sandbox) *Executor {
+func newSandboxExecutor(sb *Sandbox, category Category) *Executor {
 	return &Executor{
 		workspace: sb.Dir,
+		category:  category,
 		sandbox:   sb,
 		toolCache: map[string]string{},
 	}
@@ -153,6 +155,16 @@ func resolveSymlinks(path string) (string, error) {
 // Dispatch executes the named tool with the given input map.
 // Security violations are returned as errors; the caller forwards them to the LLM as tool errors.
 func (e *Executor) Dispatch(name string, input map[string]any) (string, error) {
+	category := e.category
+	if category == "" {
+		// A partially constructed executor must not get the unrestricted
+		// default. Only an explicit CategoryOther is allowed to use all tools.
+		category = CategoryPending
+	}
+	if !toolAllowedForCategory(category, name) {
+		return "", categoryOutOfScopeError(category, name)
+	}
+
 	str := func(k string) string { v, _ := input[k].(string); return v }
 	if e.OnToolCall != nil {
 		e.OnToolCall(describeToolCall(name, str))
@@ -198,6 +210,8 @@ func (e *Executor) dispatchTool(name string, input map[string]any, str func(stri
 			maxResults = int(v)
 		}
 		return searchHostFiles(str("query"), str("root"), str("kind"), maxResults)
+	case "import_folder":
+		return e.importFolder(str("path"), str("name"))
 	case "web_search":
 		return e.googleSearch(str("query"))
 	case "fetch_page":
@@ -237,6 +251,8 @@ func describeToolCall(name string, str func(string) string) string {
 		return "Creating directory " + str("path")
 	case "search_files":
 		return "Searching computer for " + str("query")
+	case "import_folder":
+		return "Importing folder " + str("path")
 	case "web_search":
 		return "Searching: " + str("query")
 	case "fetch_page":
@@ -287,6 +303,22 @@ func (e *Executor) writeFile(path, content string) (string, error) {
 	rel, _ := filepath.Rel(e.workspace, abs)
 	e.written = append(e.written, rel)
 	return fmt.Sprintf("wrote %d bytes → %s", len(content), path), nil
+}
+
+// importFolder stages a real folder inside the sandbox and returns the
+// sandbox-relative path the model should use.
+func (e *Executor) importFolder(path, name string) (string, error) {
+	if e.sandbox == nil {
+		return "", fmt.Errorf("import_folder is only available in sandbox mode")
+	}
+	rel, count, err := e.sandbox.ImportFolder(path, name)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(
+		"Imported %d file(s) from %s into %s. Use read_file/write_file/list_files with paths under %s (for example %s). Changes are reviewed and approved back to %s.",
+		count, path, rel, rel, rel+"/...", path,
+	), nil
 }
 
 // materialize copies a sandbox placeholder from the real workspace the first

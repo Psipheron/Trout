@@ -23,7 +23,9 @@ func calendarGet(token, path string, out interface{}) error {
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		var errBody struct {
-			Error struct{ Message string `json:"message"` } `json:"error"`
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
 		}
 		json.NewDecoder(resp.Body).Decode(&errBody) //nolint:errcheck
 		if errBody.Error.Message != "" {
@@ -49,7 +51,9 @@ func calendarPatch(token, path string, body []byte, out interface{}) error {
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		var errBody struct {
-			Error struct{ Message string `json:"message"` } `json:"error"`
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
 		}
 		json.NewDecoder(resp.Body).Decode(&errBody) //nolint:errcheck
 		if errBody.Error.Message != "" {
@@ -75,7 +79,9 @@ func calendarPost(token, path string, body []byte, out interface{}) error {
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		var errBody struct {
-			Error struct{ Message string `json:"message"` } `json:"error"`
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
 		}
 		json.NewDecoder(resp.Body).Decode(&errBody) //nolint:errcheck
 		if errBody.Error.Message != "" {
@@ -206,9 +212,9 @@ func (e *Executor) createCalendarEvent(title, start, end, description, location,
 	}
 
 	var created struct {
-		ID       string `json:"id"`
-		HtmlLink string `json:"htmlLink"`
-		Summary  string `json:"summary"`
+		ID             string `json:"id"`
+		HtmlLink       string `json:"htmlLink"`
+		Summary        string `json:"summary"`
 		ConferenceData struct {
 			EntryPoints []struct {
 				EntryPointType string `json:"entryPointType"`

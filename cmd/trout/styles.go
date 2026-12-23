@@ -68,6 +68,16 @@ var (
 			Foreground(colorPrimary).
 			Background(colorBorder).
 			Padding(0, 1)
+
+	styleActiveTab = lipgloss.NewStyle().
+			Foreground(colorBg).
+			Background(colorPrimary).
+			Bold(true).
+			Padding(0, 1)
+
+	styleInactiveTab = lipgloss.NewStyle().
+				Foreground(colorMuted).
+				Padding(0, 1)
 )
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}

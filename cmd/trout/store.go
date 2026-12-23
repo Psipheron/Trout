@@ -18,6 +18,39 @@ const (
 	StatusDone       Status = "done"
 )
 
+// Category routes a task to a tab and decides how the daemon handles it.
+type Category string
+
+const (
+	CategoryPending  Category = "pending" // waiting for the classifier
+	CategoryEmail    Category = "email"
+	CategoryCoding   Category = "coding"
+	CategoryCalendar Category = "calendar"
+	CategoryOther    Category = "other"
+)
+
+func effectiveCategory(t *Task) Category {
+	if t.Category == "" {
+		return CategoryPending
+	}
+	return t.Category
+}
+
+func categoryLabel(c Category) string {
+	switch c {
+	case CategoryEmail:
+		return "email"
+	case CategoryCoding:
+		return "coding"
+	case CategoryCalendar:
+		return "calendar"
+	case CategoryPending:
+		return "classifying"
+	default:
+		return "other"
+	}
+}
+
 type Comment struct {
 	ID         string      `json:"id"`
 	Author     string      `json:"author"` // "user" or "agent"
@@ -49,6 +82,18 @@ type Task struct {
 	Processing      bool       `json:"processing,omitempty"`
 	CurrentActivity string     `json:"current_activity,omitempty"`
 	EmailMeta       *EmailMeta `json:"email_meta,omitempty"`
+
+	// Category/ProjectPath are set once by the classifier (or directly by
+	// Gmail polling and the calendar scheduler).
+	Category    Category `json:"category,omitempty"`
+	ProjectPath string   `json:"project_path,omitempty"`
+
+	// Coding tasks are delegated to a detached smelt session in a screen
+	// server. Enter on the Coding tab attaches to it.
+	SmeltScreen    string     `json:"smelt_screen,omitempty"`
+	SmeltSessionID string     `json:"smelt_session_id,omitempty"`
+	SmeltProject   string     `json:"smelt_project,omitempty"`
+	SmeltStartedAt *time.Time `json:"smelt_started_at,omitempty"`
 }
 
 type Store struct {
@@ -130,12 +175,10 @@ func (s *Store) findTask(id string) *Task {
 }
 
 func (s *Store) addTask(title, description string) *Task {
-	return s.addEmailTask(title, description, nil)
+	return s.addTaskWithCategory(title, description, CategoryPending, nil)
 }
 
-// addEmailTask creates a task carrying the Gmail metadata needed to reply in
-// the original thread.
-func (s *Store) addEmailTask(title, description string, meta *EmailMeta) *Task {
+func (s *Store) addTaskWithCategory(title, description string, category Category, meta *EmailMeta) *Task {
 	var t *Task
 	fresh, _ := mutateStore(func(fresh *Store) {
 		fresh.nextID++
@@ -146,6 +189,7 @@ func (s *Store) addEmailTask(title, description string, meta *EmailMeta) *Task {
 			Status:      StatusTodo,
 			CreatedAt:   time.Now(),
 			EmailMeta:   meta,
+			Category:    category,
 		}
 		fresh.Tasks = append(fresh.Tasks, t)
 	})
@@ -153,6 +197,12 @@ func (s *Store) addEmailTask(title, description string, meta *EmailMeta) *Task {
 		s.Tasks = fresh.Tasks
 	}
 	return t
+}
+
+// addEmailTask creates a task carrying the Gmail metadata needed to reply in
+// the original thread.
+func (s *Store) addEmailTask(title, description string, meta *EmailMeta) *Task {
+	return s.addTaskWithCategory(title, description, CategoryEmail, meta)
 }
 
 func (s *Store) deleteTask(id string) {
@@ -202,6 +252,47 @@ func (s *Store) setTags(id string, tags []string) *Task {
 		for _, t := range fresh.Tasks {
 			if t.ID == id {
 				t.Tags = tags
+				target = t
+				break
+			}
+		}
+	})
+	if fresh != nil {
+		s.Tasks = fresh.Tasks
+	}
+	return target
+}
+
+// setCategory records the classifier result and returns the fresh task.
+func (s *Store) setCategory(id string, category Category, projectPath string) *Task {
+	var target *Task
+	fresh, _ := mutateStore(func(fresh *Store) {
+		for _, t := range fresh.Tasks {
+			if t.ID == id {
+				t.Category = category
+				t.ProjectPath = projectPath
+				target = t
+				break
+			}
+		}
+	})
+	if fresh != nil {
+		s.Tasks = fresh.Tasks
+	}
+	return target
+}
+
+// setSmelt records the detached screen session running a coding task.
+func (s *Store) setSmelt(id, screen, sessionID, project string) *Task {
+	var target *Task
+	fresh, _ := mutateStore(func(fresh *Store) {
+		now := time.Now()
+		for _, t := range fresh.Tasks {
+			if t.ID == id {
+				t.SmeltScreen = screen
+				t.SmeltSessionID = sessionID
+				t.SmeltProject = project
+				t.SmeltStartedAt = &now
 				target = t
 				break
 			}

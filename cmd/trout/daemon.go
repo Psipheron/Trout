@@ -103,6 +103,9 @@ func runDaemonLoop(cfg *Config) {
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 
+	// The 8am calendar overview runs independently of the daemon mode.
+	go runCalendarDigestScheduler()
+
 	if cfg.DaemonMode == DaemonModeResponsive {
 		runResponsive(cfg, sigs)
 	} else if cfg.DaemonMode == DaemonModeNightly {

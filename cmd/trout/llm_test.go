@@ -1,6 +1,39 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestRepeatedToolCallTrackerStopsOnThirdIdenticalCall(t *testing.T) {
+	tracker := newRepeatedToolCallTracker()
+	first := map[string]any{"path": "a.txt"}
+	if tracker.Repeated("read_file", first) {
+		t.Fatal("stops after one call")
+	}
+	if tracker.Repeated("read_file", map[string]any{"path": "a.txt"}) {
+		t.Fatal("stops after two calls")
+	}
+	if !tracker.Repeated("read_file", first) {
+		t.Fatal("expected the third identical call to be stopped")
+	}
+}
+
+func TestRepeatedToolCallTrackerKeepsDistinctCalls(t *testing.T) {
+	tracker := newRepeatedToolCallTracker()
+	tracker.Repeated("read_file", map[string]any{"path": "a.txt"})
+	tracker.Repeated("read_file", map[string]any{"path": "b.txt"})
+	if tracker.Repeated("read_file", map[string]any{"path": "c.txt"}) {
+		t.Fatal("distinct calls should not trip the limit")
+	}
+}
+
+func TestRepeatedToolCallMessageMentionsTool(t *testing.T) {
+	msg := repeatedToolCallMessage("read_file", map[string]any{"path": "a.txt"})
+	if !strings.Contains(msg, "read_file") || !strings.Contains(msg, "3 times") {
+		t.Fatalf("unexpected message: %q", msg)
+	}
+}
 
 func TestStripThinkBlocksRemovesClosedBlock(t *testing.T) {
 	in := "<think>hmm, let me consider the options...\nokay.</think>\n\nHere is the answer."

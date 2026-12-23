@@ -19,11 +19,15 @@ type llmMessage struct {
 
 // callLLM routes to the correct provider implementation.
 func callLLM(cfg *Config, task *Task) (string, error) {
+	return callLLMText(cfg, buildSystemPrompt(task), buildMessages(task))
+}
+
+// callLLMText sends an arbitrary system prompt and message list to the
+// configured provider. Used by the task classifier.
+func callLLMText(cfg *Config, system string, messages []llmMessage) (string, error) {
 	if cfg.APIKey == "" && cfg.Provider != "local" {
 		return "", fmt.Errorf("no API key set for provider %q — open config with 'c'", cfg.Provider)
 	}
-	system := buildSystemPrompt(task)
-	messages := buildMessages(task)
 
 	switch cfg.Provider {
 	case "claude":
@@ -31,9 +35,7 @@ func callLLM(cfg *Config, task *Task) (string, error) {
 	case "gemini":
 		return callOpenAICompat(cfg, system, messages, "https://generativelanguage.googleapis.com/v1beta/openai")
 	case "groq":
-
 		return callOpenAICompat(cfg, system, messages, "https://api.groq.com/openai/v1")
-
 	case "local":
 		base := strings.TrimRight(cfg.LocalURL, "/")
 		if !strings.HasSuffix(base, "/v1") {
