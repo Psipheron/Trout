@@ -24,8 +24,8 @@ A terminal task manager with an AI agent backend. Create tasks, chat with an AI 
 ## Installation
 
 ```bash
-git clone https://github.com/Pkill-MyDaemons/task-agent
-cd task-agent
+git clone https://github.com/Psipheron/Trout
+cd Trout
 go build -o trout ./cmd/trout
 ./trout
 ```
