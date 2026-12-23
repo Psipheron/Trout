@@ -51,17 +51,27 @@ func processTask(cfg *Config, task *Task, store *Store) {
 		return
 	}
 
+	// Approving or rejecting the previous run is what publishes changes; don't
+	// silently stack a second unreviewed sandbox on top of it.
+	if pending := store.pendingChanges(task.ID); pending != nil {
+		store.addComment(task.ID, "agent",
+			"*Waiting for you to approve or reject the pending changes before the next run.*",
+			nil, nil)
+		return
+	}
+
 	workspace := cfg.WorkDir
 	if workspace == "" {
 		workspace = defaultWorkspace()
 	}
 
-	exec, err := newExecutor(workspace)
+	sandbox, err := newSandbox(task.ID, workspace)
 	if err != nil {
 		store.addComment(task.ID, "agent",
-			fmt.Sprintf("*Could not set up workspace: %s*", err), nil, nil)
+			fmt.Sprintf("*Could not set up sandbox: %s*", err), nil, nil)
 		return
 	}
+	exec := newSandboxExecutor(sandbox)
 	exec.cfg = cfg
 
 	store.setProcessing(task.ID, true)
@@ -72,6 +82,7 @@ func processTask(cfg *Config, task *Task, store *Store) {
 
 	raw, files, err := callLLMLoop(cfg, task, exec)
 	if err != nil {
+		sandbox.Discard()
 		store.addComment(task.ID, "agent",
 			fmt.Sprintf("*Agent error: %s*", err), nil, nil)
 		return
@@ -79,6 +90,7 @@ func processTask(cfg *Config, task *Task, store *Store) {
 
 	// Strip file links block (already handled by callLLMLoop / parseAgentResponse)
 	body, emailDraft := parseEmailDraft(raw)
+	applyReplyContext(task, emailDraft)
 
 	// Mode 3: auto-send immediately
 	if emailDraft != nil && cfg.EmailMode == EmailModeAutoSend {
@@ -92,7 +104,16 @@ func processTask(cfg *Config, task *Task, store *Store) {
 		}
 	}
 
-	store.addComment(task.ID, "agent", body, files, emailDraft)
+	changes, diffErr := sandbox.Diff()
+	if diffErr != nil {
+		body += fmt.Sprintf("\n\n*Could not diff sandbox: %s*", diffErr)
+		sandbox.Discard()
+		changes = nil
+	} else if changes == nil {
+		sandbox.Discard()
+	}
+
+	store.addCommentWithChanges(task.ID, "agent", body, files, emailDraft, changes)
 	store.markInProgress(task.ID)
 
 	if cfg.NotifyWebhookURL != "" {

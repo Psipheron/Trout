@@ -60,6 +60,17 @@ var toolSchemas = []struct {
 		Required: []string{"path"},
 	},
 	{
+		Name:        "search_files",
+		Description: "Search the real computer for files or directories by name (read-only, no file contents). Use this to find a project directory. Defaults to your home directory.",
+		Properties: map[string]any{
+			"query":       map[string]any{"type": "string", "description": "Name or glob to match, e.g. \"my-project\" or \"*invoice*\"."},
+			"root":        map[string]any{"type": "string", "description": "Optional absolute directory to search under. Must be inside your home directory or /Volumes."},
+			"kind":        map[string]any{"type": "string", "description": "Optional: dir, file, or any (default any)."},
+			"max_results": map[string]any{"type": "integer", "description": "Maximum matches, default 20, cap 100."},
+		},
+		Required: []string{"query"},
+	},
+	{
 		Name:        "web_search",
 		Description: "Search Google; returns title/URL/snippet. Pair with fetch_page for full content.",
 		Properties: map[string]any{
@@ -118,11 +129,13 @@ var toolSchemas = []struct {
 func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string) string {
 	var b strings.Builder
 	b.WriteString("You are a task agent. Use tools to act — don't just describe what you'd do. ")
-	fmt.Fprintf(&b, "Workspace: %s\n\n", workspace)
+	fmt.Fprintf(&b, "Sandbox workspace: %s\n\n", workspace)
 
+	b.WriteString("You are isolated in a sandbox. You may edit files and run commands freely here; nothing you change reaches the real workspace until the user approves the diff. ")
 	b.WriteString("Rules: gather info via tools before answering, don't guess. ")
 	b.WriteString("For code tasks, create_directory(\"projects/<name>\") then write files inside it. ")
 	b.WriteString("Paths outside the workspace are blocked — adjust and continue. ")
+	b.WriteString("search_files can locate file and directory names on the real computer, but it is read-only and does not grant access to their contents; use it to find a project folder, then tell the user the path. ")
 	b.WriteString("After a calendar action, report the event title, time, Meet link, and invitees.\n\n")
 
 	b.WriteString("**Current task:**\n")
@@ -306,11 +319,11 @@ func claudeAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 // ── OpenAI-compatible agent loop ─────────────────────────────────────────────
 
 type openAIMsg struct {
-	Role       string         `json:"role"`
-	Content    any            `json:"content"` // string or null
-	ToolCalls  []oaiToolCall  `json:"tool_calls,omitempty"`
-	ToolCallID string         `json:"tool_call_id,omitempty"`
-	Name       string         `json:"name,omitempty"`
+	Role       string        `json:"role"`
+	Content    any           `json:"content"` // string or null
+	ToolCalls  []oaiToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string        `json:"tool_call_id,omitempty"`
+	Name       string        `json:"name,omitempty"`
 }
 
 type oaiToolCall struct {

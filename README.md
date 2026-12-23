@@ -51,7 +51,9 @@ Requires Go 1.21+.
 |-----|--------|
 | `r` | Reply / add comment |
 | `j` / `k` | Scroll |
-| `f` | Browse files the agent wrote |
+| `f` | Browse files the agent wrote / inspect sandbox diffs |
+| `a` | Approve pending sandbox changes (copy into the real work dir) |
+| `x` | Reject pending sandbox changes |
 | `y` | Approve & send pending email draft |
 | `n` | Edit pending email draft before sending |
 | `esc` | Back to task list |
@@ -97,6 +99,7 @@ The agent runs an agentic loop (up to 12 tool-call rounds) with these tools:
 | `run_command` | Run a shell command (30s timeout) |
 | `list_files` | List files at a path |
 | `create_directory` | Create a directory |
+| `search_files` | Find file/directory names on the real computer (read-only) |
 | `web_search` | Search Google and return titles, URLs, and snippets |
 | `fetch_page` | Fetch any URL and return its text content |
 | `list_calendar_events` | List upcoming Google Calendar events |
@@ -104,7 +107,7 @@ The agent runs an agentic loop (up to 12 tool-call rounds) with these tools:
 
 `web_search` and `fetch_page` require the [flounder](https://github.com/ByteTheBait/flounder) server to be running on `localhost:8000`.
 
-**Workspace sandbox:** All file operations are confined to the work dir. Sensitive paths (`.ssh`, `.aws`, credentials, etc.) and dangerous commands (`sudo`, `rm -rf /`, fork bombs, etc.) are blocked.
+**Sandbox & approval:** Each agent run gets a private lazy mirror of the work dir (build/dependency folders are skipped, and sensitive files such as `.ssh`, `.env`, credentials, and API-key configs never enter it). The model can edit and run commands freely inside that sandbox; shell commands run under [MXC](https://github.com/microsoft/mxc) with only the sandbox mounted read-write (network stays available). When the run finishes, the task shows the changed files and diffs with `a` to approve (copy into the real work dir) or `x` to reject. Nothing reaches the real workspace before approval.
 
 **Project convention:** The agent creates `projects/<name>/` inside the workspace for code.
 

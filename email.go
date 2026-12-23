@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/smtp"
 	"strings"
 	"time"
@@ -52,11 +53,18 @@ func cycleEmailMode(m EmailMode, forward bool) EmailMode {
 
 // EmailDraft is an email reply drafted by the agent and stored on a Comment.
 type EmailDraft struct {
-	To      string     `json:"to"`
-	Subject string     `json:"subject"`
-	Body    string     `json:"body"`
-	Status  string     `json:"status"` // "pending" | "sent" | "rejected"
-	SentAt  *time.Time `json:"sent_at,omitempty"`
+	To      string `json:"to"`
+	Subject string `json:"subject"`
+	Body    string `json:"body"`
+	Status  string `json:"status"` // "pending" | "sent" | "rejected"
+
+	// Threading metadata copied from the message being replied to. Without
+	// these a "Re:" email starts a new conversation instead of replying.
+	InReplyTo  string `json:"in_reply_to,omitempty"`
+	References string `json:"references,omitempty"`
+	ThreadID   string `json:"thread_id,omitempty"`
+
+	SentAt *time.Time `json:"sent_at,omitempty"`
 }
 
 // sendEmail routes to Gmail API or SMTP based on the configured provider.
@@ -67,6 +75,28 @@ func sendEmail(cfg *Config, draft *EmailDraft) error {
 	return sendEmailSMTP(cfg, draft)
 }
 
+// sanitizeHeader keeps model-generated values from injecting extra headers.
+func sanitizeHeader(s string) string {
+	return strings.NewReplacer("\r", " ", "\n", " ").Replace(s)
+}
+
+// emailHeaders builds the RFC 5322 header block, including the threading
+// headers that make the message a reply rather than a new email.
+func emailHeaders(from string, draft *EmailDraft) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "From: %s\r\n", sanitizeHeader(from))
+	fmt.Fprintf(&b, "To: %s\r\n", sanitizeHeader(draft.To))
+	fmt.Fprintf(&b, "Subject: %s\r\n", sanitizeHeader(draft.Subject))
+	if draft.InReplyTo != "" {
+		fmt.Fprintf(&b, "In-Reply-To: %s\r\n", sanitizeHeader(draft.InReplyTo))
+	}
+	if draft.References != "" {
+		fmt.Fprintf(&b, "References: %s\r\n", sanitizeHeader(draft.References))
+	}
+	b.WriteString("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+	return b.String()
+}
+
 // sendEmailGmail sends via the Gmail REST API using an OAuth2 access token.
 func sendEmailGmail(cfg *Config, draft *EmailDraft) error {
 	token, err := getValidAccessToken(cfg)
@@ -74,14 +104,15 @@ func sendEmailGmail(cfg *Config, draft *EmailDraft) error {
 		return err
 	}
 
-	from := cfg.FromAddr
-	headers := fmt.Sprintf(
-		"From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
-		from, draft.To, draft.Subject,
-	)
-	raw := base64.URLEncoding.EncodeToString([]byte(headers + draft.Body))
+	raw := base64.URLEncoding.EncodeToString([]byte(emailHeaders(cfg.FromAddr, draft) + draft.Body))
 
-	body, _ := json.Marshal(map[string]string{"raw": raw})
+	payload := map[string]string{"raw": raw}
+	if draft.ThreadID != "" {
+		// Gmail's threadId files the sent message into the original
+		// conversation even if the headers alone aren't enough.
+		payload["threadId"] = draft.ThreadID
+	}
+	body, _ := json.Marshal(payload)
 	req, err := http.NewRequest("POST", "https://gmail.googleapis.com/gmail/v1/users/me/messages/send", bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -123,13 +154,8 @@ func sendEmailSMTP(cfg *Config, draft *EmailDraft) error {
 
 	addr := fmt.Sprintf("%s:%d", cfg.SMTPHost, cfg.SMTPPort)
 	from := cfg.FromAddr
-	to := []string{draft.To}
-
-	headers := fmt.Sprintf(
-		"From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
-		from, draft.To, draft.Subject,
-	)
-	msg := []byte(headers + draft.Body)
+	to := []string{envelopeAddress(draft.To)}
+	msg := []byte(emailHeaders(from, draft) + draft.Body)
 
 	if cfg.SMTPPort == 465 {
 		return sendTLS(addr, cfg.SMTPHost, cfg.SMTPUser, cfg.SMTPPassword, from, to, msg)
@@ -195,20 +221,27 @@ func isNoReplyAddress(addr string) bool {
 		strings.Contains(lower, "donotreply")
 }
 
-// isNoReplySender checks the "From:" line embedded in a task's description.
-func isNoReplySender(task *Task) bool {
-	for _, line := range strings.Split(task.Description, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(strings.ToLower(line), "from:") {
-			return isNoReplyAddress(line[5:])
-		}
+// envelopeAddress extracts the bare address from a "Name <addr>" value for
+// use as an SMTP envelope recipient. Falls back to the raw value.
+func envelopeAddress(s string) string {
+	if addr, err := mail.ParseAddress(s); err == nil {
+		return addr.Address
 	}
-	return false
+	return strings.TrimSpace(s)
 }
 
-// emailSender extracts the sender address from the "From:" line in a task
-// description, returning "" if none is found.
+// isNoReplySender reports whether the task came from an automated sender.
+func isNoReplySender(task *Task) bool {
+	return isNoReplyAddress(emailSender(task))
+}
+
+// emailSender returns the address the task's email came from, preferring the
+// metadata captured at poll time and falling back to the "From:" line in the
+// description for tasks created before that metadata was stored.
 func emailSender(task *Task) string {
+	if task.EmailMeta != nil && task.EmailMeta.From != "" {
+		return task.EmailMeta.From
+	}
 	for _, line := range strings.Split(task.Description, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(strings.ToLower(line), "from:") {
@@ -216,6 +249,36 @@ func emailSender(task *Task) string {
 		}
 	}
 	return ""
+}
+
+// applyReplyContext copies the original message's threading metadata onto a
+// drafted reply. The model only supplies to/subject/body; In-Reply-To,
+// References, and Gmail's thread ID must come from the source message or the
+// reply is delivered as a brand-new email in its own thread.
+func applyReplyContext(task *Task, draft *EmailDraft) {
+	if task == nil || draft == nil || task.EmailMeta == nil {
+		return
+	}
+	meta := task.EmailMeta
+	if draft.To == "" {
+		draft.To = meta.From
+	}
+	if draft.InReplyTo == "" {
+		draft.InReplyTo = meta.MessageID
+	}
+	if draft.References == "" {
+		refs := strings.TrimSpace(meta.References)
+		if meta.MessageID != "" {
+			if refs != "" {
+				refs += " "
+			}
+			refs += meta.MessageID
+		}
+		draft.References = refs
+	}
+	if draft.ThreadID == "" {
+		draft.ThreadID = meta.ThreadID
+	}
 }
 
 // parseEmailDraft extracts a <!-- task-agent-email ... --> block from raw text.

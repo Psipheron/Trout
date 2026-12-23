@@ -45,8 +45,9 @@ type gmailListResponse struct {
 }
 
 type gmailMessage struct {
-	ID      string `json:"id"`
-	Payload struct {
+	ID       string `json:"id"`
+	ThreadID string `json:"threadId"`
+	Payload  struct {
 		Headers []struct {
 			Name  string `json:"name"`
 			Value string `json:"value"`
@@ -202,7 +203,12 @@ func pollGmailInbox(cfg *Config, store *Store) error {
 		body := gmailMessageBody(msg)
 		description := fmt.Sprintf("From: %s\n\n%s", from, body)
 
-		store.addTask(subject, description)
+		store.addEmailTask(subject, description, &EmailMeta{
+			From:       from,
+			MessageID:  gmailHeader(msg, "message-id"),
+			References: gmailHeader(msg, "references"),
+			ThreadID:   msg.ThreadID,
+		})
 		daemonLog("gmail poll: created task %q from %s", subject, from)
 		_ = gmailMarkRead(token, m.ID)
 

@@ -125,6 +125,33 @@ func TestMutateStoreDoesNotLoseConcurrentWrite(t *testing.T) {
 	}
 }
 
+func TestPendingChangeSetLifecycle(t *testing.T) {
+	withTempStore(t)
+	s := &Store{}
+	task := s.addTask("A", "")
+	cs := &ChangeSet{ID: "cs1", Status: "pending", Files: []FileChange{{Path: "a.txt", Status: "modified"}}}
+	s.addCommentWithChanges(task.ID, "agent", "done", nil, nil, cs)
+
+	if got := s.pendingChanges(task.ID); got == nil || got.ID != "cs1" {
+		t.Fatalf("expected pending change set, got %+v", got)
+	}
+	s.updateChangeSet(task.ID, "cs1", "approved")
+	if got := s.pendingChanges(task.ID); got != nil {
+		t.Fatalf("expected no pending change set after approval, got %+v", got)
+	}
+	fresh, err := loadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := fresh.findTask(task.ID)
+	if got == nil || len(got.Comments) != 1 || got.Comments[0].Changes == nil {
+		t.Fatalf("change set not persisted: %+v", got)
+	}
+	if got.Comments[0].Changes.Status != "approved" || got.Comments[0].Changes.AppliedAt == nil {
+		t.Fatalf("change set not resolved: %+v", got.Comments[0].Changes)
+	}
+}
+
 func TestAtomicWriteFileLeavesNoPartialFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "data.json")

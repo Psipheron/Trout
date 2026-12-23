@@ -24,7 +24,7 @@ var sensitiveBlocks = []string{
 	"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
 	".env", "credentials", "secrets", "private_key",
 	"keychain", ".config/gcloud", ".config/gh",
-	"token", "password",
+	"token", "password", ".task-agent", "oauth_token", "gmail_seen",
 }
 
 // dangerousCmds are shell patterns that are always denied.
@@ -40,6 +40,7 @@ type Executor struct {
 	workspace string
 	written   []string // files written this session
 	cfg       *Config
+	sandbox   *Sandbox // non-nil when tools run against a lazy sandbox
 
 	// OnToolCall, if set, is invoked with a short human-readable
 	// description right before each tool dispatch — used to surface live
@@ -61,6 +62,7 @@ type Executor struct {
 var cacheableTools = map[string]bool{
 	"read_file":            true,
 	"list_files":           true,
+	"search_files":         true,
 	"web_search":           true,
 	"fetch_page":           true,
 	"list_calendar_events": true,
@@ -74,7 +76,19 @@ func newExecutor(workspace string) (*Executor, error) {
 	if err != nil {
 		return nil, err
 	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
 	return &Executor{workspace: abs, toolCache: map[string]string{}}, nil
+}
+
+// newSandboxExecutor returns an Executor rooted at an already-indexed sandbox.
+func newSandboxExecutor(sb *Sandbox) *Executor {
+	return &Executor{
+		workspace: sb.Dir,
+		sandbox:   sb,
+		toolCache: map[string]string{},
+	}
 }
 
 // resolveSafe resolves path inside the workspace and checks safety.
@@ -95,6 +109,18 @@ func (e *Executor) resolveSafe(path string) (string, error) {
 		)
 	}
 
+	// The lexical check above is not enough: a symlink inside the workspace
+	// can point at ~/.ssh. Resolve existing components before trusting a path.
+	if resolved, err := resolveSymlinks(abs); err == nil {
+		abs = resolved
+		if abs != e.workspace && !strings.HasPrefix(abs, wsPrefix) {
+			return "", fmt.Errorf(
+				"BLOCKED: path %q resolves outside the workspace — access denied",
+				path,
+			)
+		}
+	}
+
 	lower := strings.ToLower(abs)
 	for _, pattern := range sensitiveBlocks {
 		if strings.Contains(lower, pattern) {
@@ -105,6 +131,23 @@ func (e *Executor) resolveSafe(path string) (string, error) {
 		}
 	}
 	return abs, nil
+}
+
+// resolveSymlinks resolves the deepest existing ancestor of path, so checks
+// also cover paths that do not exist yet (e.g. a write_file target).
+func resolveSymlinks(path string) (string, error) {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved, nil
+	}
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path, nil
+	}
+	resolvedParent, err := resolveSymlinks(parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolvedParent, filepath.Base(path)), nil
 }
 
 // Dispatch executes the named tool with the given input map.
@@ -149,6 +192,12 @@ func (e *Executor) dispatchTool(name string, input map[string]any, str func(stri
 		return e.listFiles(str("path"))
 	case "create_directory":
 		return e.createDirectory(str("path"))
+	case "search_files":
+		maxResults := 20
+		if v, ok := input["max_results"].(float64); ok && v > 0 {
+			maxResults = int(v)
+		}
+		return searchHostFiles(str("query"), str("root"), str("kind"), maxResults)
 	case "web_search":
 		return e.googleSearch(str("query"))
 	case "fetch_page":
@@ -186,6 +235,8 @@ func describeToolCall(name string, str func(string) string) string {
 		return "Listing " + p
 	case "create_directory":
 		return "Creating directory " + str("path")
+	case "search_files":
+		return "Searching computer for " + str("query")
 	case "web_search":
 		return "Searching: " + str("query")
 	case "fetch_page":
@@ -206,6 +257,9 @@ func (e *Executor) readFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := e.materialize(abs); err != nil {
+		return "", err
+	}
 	data, err := os.ReadFile(abs)
 	if err != nil {
 		return "", err
@@ -216,6 +270,11 @@ func (e *Executor) readFile(path string) (string, error) {
 func (e *Executor) writeFile(path, content string) (string, error) {
 	abs, err := e.resolveSafe(path)
 	if err != nil {
+		return "", err
+	}
+	// Preserve the base file's mode and diff baseline before overwriting a
+	// placeholder with model-supplied content.
+	if err := e.materialize(abs); err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0755); err != nil {
@@ -230,7 +289,30 @@ func (e *Executor) writeFile(path, content string) (string, error) {
 	return fmt.Sprintf("wrote %d bytes → %s", len(content), path), nil
 }
 
+// materialize copies a sandbox placeholder from the real workspace the first
+// time the model touches that path. It is a no-op outside sandbox mode.
+func (e *Executor) materialize(abs string) error {
+	if e.sandbox == nil {
+		return nil
+	}
+	rel, ok := e.sandbox.relPath(abs)
+	if !ok {
+		return nil
+	}
+	return e.sandbox.Materialize(rel)
+}
+
 func (e *Executor) runCommand(command string) (string, error) {
+	// In sandbox mode the MXC kernel policy enforces the filesystem boundary,
+	// so the in-process deny-list (which blocks safe-but-destructive-looking
+	// commands) is unnecessary. Inside the sandbox the model gets yolo mode.
+	if e.sandbox != nil {
+		if err := e.sandbox.MaterializeAll(); err != nil {
+			return "", fmt.Errorf("sandbox materialize: %w", err)
+		}
+		return runMXC(e.sandbox.Dir, command)
+	}
+
 	lower := strings.ToLower(command)
 	for _, blocked := range dangerousCmds {
 		if strings.Contains(lower, strings.ToLower(blocked)) {

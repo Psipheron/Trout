@@ -129,6 +129,28 @@ func (m detailModel) keyThread(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.view = svFilePick
 			m.fileCursor = 0
 		}
+	case "a":
+		if cs := m.store.pendingChanges(m.task.ID); cs != nil {
+			if err := ApplyChangeSet(cs); err != nil {
+				m.statusMsg = "approve failed: " + err.Error()
+			} else {
+				if t := m.store.updateChangeSet(m.task.ID, cs.ID, "approved"); t != nil {
+					m.task = t
+				}
+				cs.Discard()
+				m.statusMsg = fmt.Sprintf("Applied %d change(s) to the workspace", len(cs.Files))
+				m = m.refreshViewport()
+			}
+		}
+	case "x":
+		if cs := m.store.pendingChanges(m.task.ID); cs != nil {
+			if t := m.store.updateChangeSet(m.task.ID, cs.ID, "rejected"); t != nil {
+				m.task = t
+			}
+			cs.Discard()
+			m.statusMsg = "Changes rejected — workspace untouched"
+			m = m.refreshViewport()
+		}
 	case "y":
 		if draft := m.store.pendingDraft(m.task.ID); draft != nil {
 			cfg, _ := loadConfig()
@@ -268,18 +290,56 @@ func (m detailModel) refreshViewport() detailModel {
 func (m detailModel) allFiles() []string {
 	var files []string
 	seen := map[string]bool{}
+	add := func(f string) {
+		if f != "" && !seen[f] {
+			files = append(files, f)
+			seen[f] = true
+		}
+	}
 	for _, c := range m.task.Comments {
 		for _, f := range c.Files {
-			if !seen[f] {
-				files = append(files, f)
-				seen[f] = true
+			add(f)
+		}
+		if c.Changes != nil {
+			for _, ch := range c.Changes.Files {
+				add(ch.Path)
 			}
 		}
 	}
 	return files
 }
 
+// changeFor returns the stored diff for a changed file, if any.
+func (m detailModel) changeFor(path string) *FileChange {
+	for i := len(m.task.Comments) - 1; i >= 0; i-- {
+		cs := m.task.Comments[i].Changes
+		if cs == nil {
+			continue
+		}
+		for j := range cs.Files {
+			if cs.Files[j].Path == path {
+				return &cs.Files[j]
+			}
+		}
+	}
+	return nil
+}
+
 func (m detailModel) renderFile(path string) string {
+	if ch := m.changeFor(path); ch != nil && ch.Diff != "" {
+		md := fmt.Sprintf("**`%s`** — %s\n\n```diff\n%s\n```", path, ch.Status, ch.Diff)
+		r, err := glamour.NewTermRenderer(
+			glamour.WithStandardStyle("dark"),
+			glamour.WithWordWrap(m.width-6),
+		)
+		if err == nil {
+			if rendered, err := r.Render(md); err == nil {
+				return rendered
+			}
+		}
+		return ch.Diff
+	}
+
 	cfg, _ := loadConfig()
 	workDir := "."
 	if cfg != nil {
@@ -335,6 +395,9 @@ func (m detailModel) viewThread() string {
 	emailHint := ""
 	if m.store.pendingDraft(m.task.ID) != nil {
 		emailHint = "  •  " + lipgloss.NewStyle().Foreground(colorUnread).Bold(true).Render("y send  n edit")
+	}
+	if m.store.pendingChanges(m.task.ID) != nil {
+		emailHint += "  •  " + lipgloss.NewStyle().Foreground(colorUnread).Bold(true).Render("a approve  x reject")
 	}
 	help := styleHelp.Render("r reply  •  j/k scroll"+fileHint) + emailHint + styleHelp.Render("  •  esc back")
 
@@ -477,6 +540,9 @@ func renderComment(c Comment, width int) string {
 		fileSection = "\n" + styleMuted.Render("files: ") + strings.Join(links, "  ")
 	}
 
+	// sandbox changes
+	changesSection := renderChangeSet(c.Changes)
+
 	// email draft
 	emailSection := renderEmailDraft(c.EmailDraft)
 
@@ -490,7 +556,50 @@ func renderComment(c Comment, width int) string {
 		BorderStyle(lipgloss.ThickBorder()).
 		BorderForeground(borderColor).
 		PaddingLeft(1).
-		Render(header + "\n" + body + fileSection + emailSection)
+		Render(header + "\n" + body + fileSection + changesSection + emailSection)
+}
+
+func renderChangeSet(cs *ChangeSet) string {
+	if cs == nil || len(cs.Files) == 0 {
+		return ""
+	}
+
+	var rows []string
+	for _, ch := range cs.Files {
+		marker, color := "M", colorUnread
+		switch ch.Status {
+		case "added":
+			marker, color = "A", colorDone
+		case "deleted":
+			marker, color = "D", colorInProg
+		}
+		rows = append(rows, "  "+
+			lipgloss.NewStyle().Foreground(color).Bold(true).Render(marker)+
+			" "+ch.Path)
+	}
+
+	var title string
+	switch cs.Status {
+	case "approved":
+		title = lipgloss.NewStyle().Foreground(colorDone).Bold(true).
+			Render(fmt.Sprintf("Changes applied (%d files)", len(cs.Files)))
+	case "rejected":
+		title = styleMuted.Render(fmt.Sprintf("Changes rejected (%d files)", len(cs.Files)))
+	default:
+		title = lipgloss.NewStyle().Foreground(colorUnread).Bold(true).
+			Render(fmt.Sprintf("Sandbox changes ready (%d files)", len(cs.Files)))
+	}
+
+	body := title + "\n" + strings.Join(rows, "\n")
+	if cs.Status == "pending" {
+		body += "\n" + styleHelp.Render("a approve  •  x reject  •  f inspect diffs")
+	}
+	return "\n" + lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(colorBorder).
+		Padding(0, 1).
+		MarginTop(1).
+		Render(body)
 }
 
 func renderEmailDraft(d *EmailDraft) string {

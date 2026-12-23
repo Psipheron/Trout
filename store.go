@@ -24,20 +24,31 @@ type Comment struct {
 	Body       string      `json:"body"`
 	Files      []string    `json:"files,omitempty"`
 	EmailDraft *EmailDraft `json:"email_draft,omitempty"`
+	Changes    *ChangeSet  `json:"changes,omitempty"`
 	CreatedAt  time.Time   `json:"created_at"`
 }
 
+// EmailMeta records the message a task was created from so replies can be
+// threaded onto the original conversation.
+type EmailMeta struct {
+	From       string `json:"from,omitempty"`
+	MessageID  string `json:"message_id,omitempty"`
+	References string `json:"references,omitempty"`
+	ThreadID   string `json:"thread_id,omitempty"`
+}
+
 type Task struct {
-	ID              string    `json:"id"`
-	Title           string    `json:"title"`
-	Description     string    `json:"description"`
-	Status          Status    `json:"status"`
-	CreatedAt       time.Time `json:"created_at"`
-	Comments        []Comment `json:"comments"`
-	HasUnread       bool      `json:"has_unread"`
-	Tags            []string  `json:"tags,omitempty"`
-	Processing      bool      `json:"processing,omitempty"`
-	CurrentActivity string    `json:"current_activity,omitempty"`
+	ID              string     `json:"id"`
+	Title           string     `json:"title"`
+	Description     string     `json:"description"`
+	Status          Status     `json:"status"`
+	CreatedAt       time.Time  `json:"created_at"`
+	Comments        []Comment  `json:"comments"`
+	HasUnread       bool       `json:"has_unread"`
+	Tags            []string   `json:"tags,omitempty"`
+	Processing      bool       `json:"processing,omitempty"`
+	CurrentActivity string     `json:"current_activity,omitempty"`
+	EmailMeta       *EmailMeta `json:"email_meta,omitempty"`
 }
 
 type Store struct {
@@ -119,6 +130,12 @@ func (s *Store) findTask(id string) *Task {
 }
 
 func (s *Store) addTask(title, description string) *Task {
+	return s.addEmailTask(title, description, nil)
+}
+
+// addEmailTask creates a task carrying the Gmail metadata needed to reply in
+// the original thread.
+func (s *Store) addEmailTask(title, description string, meta *EmailMeta) *Task {
 	var t *Task
 	fresh, _ := mutateStore(func(fresh *Store) {
 		fresh.nextID++
@@ -128,6 +145,7 @@ func (s *Store) addTask(title, description string) *Task {
 			Description: description,
 			Status:      StatusTodo,
 			CreatedAt:   time.Now(),
+			EmailMeta:   meta,
 		}
 		fresh.Tasks = append(fresh.Tasks, t)
 	})
@@ -270,6 +288,12 @@ func (s *Store) markInProgress(id string) *Task {
 }
 
 func (s *Store) addComment(taskID, author, body string, files []string, draft *EmailDraft) *Task {
+	return s.addCommentWithChanges(taskID, author, body, files, draft, nil)
+}
+
+// addCommentWithChanges posts a comment and attaches a sandbox change set for
+// review, if the run changed anything.
+func (s *Store) addCommentWithChanges(taskID, author, body string, files []string, draft *EmailDraft, changes *ChangeSet) *Task {
 	var target *Task
 	fresh, _ := mutateStore(func(fresh *Store) {
 		for _, t := range fresh.Tasks {
@@ -280,6 +304,7 @@ func (s *Store) addComment(taskID, author, body string, files []string, draft *E
 					Body:       body,
 					Files:      files,
 					EmailDraft: draft,
+					Changes:    changes,
 					CreatedAt:  time.Now(),
 				})
 				if author == "agent" {
@@ -319,6 +344,49 @@ func (s *Store) updateEmailDraft(taskID, status string) {
 	if fresh != nil {
 		s.Tasks = fresh.Tasks
 	}
+}
+
+// pendingChanges returns the first pending sandbox change set on a task, or
+// nil. Only one run can be awaiting review at a time.
+func (s *Store) pendingChanges(taskID string) *ChangeSet {
+	for _, t := range s.Tasks {
+		if t.ID != taskID {
+			continue
+		}
+		for _, c := range t.Comments {
+			if c.Changes != nil && c.Changes.Status == "pending" {
+				return c.Changes
+			}
+		}
+	}
+	return nil
+}
+
+// updateChangeSet moves a change set to approved/rejected and records when it
+// was resolved. It returns the fresh task (or nil if not found).
+func (s *Store) updateChangeSet(taskID, changeID, status string) *Task {
+	var target *Task
+	fresh, _ := mutateStore(func(fresh *Store) {
+		now := time.Now()
+		for _, t := range fresh.Tasks {
+			if t.ID != taskID {
+				continue
+			}
+			for i := range t.Comments {
+				cs := t.Comments[i].Changes
+				if cs != nil && cs.ID == changeID {
+					cs.Status = status
+					cs.AppliedAt = &now
+					target = t
+					return
+				}
+			}
+		}
+	})
+	if fresh != nil {
+		s.Tasks = fresh.Tasks
+	}
+	return target
 }
 
 // pendingDraft returns the first pending email draft on a task, or nil.
