@@ -37,6 +37,12 @@ const (
 	// notifications
 	cfgNotifyWebhookURL
 	cfgNotifyWebhookFormat
+	// voice conductor
+	cfgVoiceEnabled
+	cfgVoiceBackend
+	cfgVoiceName
+	cfgVoiceBinary
+	cfgVoiceSocket
 	// daemon button
 	cfgDaemonBtn
 	cfgFieldCount
@@ -107,7 +113,7 @@ func (m configModel) updateNav(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "q":
 		lm := m.returnTo.restored(m.store, m.width, m.height)
-		return lm, storeTick(false)
+		return lm, tea.Batch(storeTick(false), lm.enterTabCmd())
 	case "ctrl+c":
 		return m, tea.Quit
 	case "up", "k":
@@ -162,6 +168,13 @@ func (m configModel) updateNav(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			_ = saveConfig(m.cfg)
 		case cfgNotifyWebhookFormat:
 			m.cfg.NotifyWebhookFormat = cycleWebhookFormat(m.cfg.NotifyWebhookFormat, fwd)
+			_ = saveConfig(m.cfg)
+		case cfgVoiceEnabled:
+			m.cfg.VoiceEnabled = !m.cfg.VoiceEnabled
+			_ = saveConfig(m.cfg)
+		case cfgVoiceBackend:
+			m.cfg.VoiceBackend = cycleVoiceBackend(m.cfg.VoiceBackend, fwd)
+			m.cfg.VoiceName = defaultVoiceName(m.cfg.VoiceBackend)
 			_ = saveConfig(m.cfg)
 		}
 	}
@@ -219,6 +232,13 @@ func (m configModel) activate() (tea.Model, tea.Cmd) {
 		_ = saveConfig(m.cfg)
 	case cfgNotifyWebhookFormat:
 		m.cfg.NotifyWebhookFormat = cycleWebhookFormat(m.cfg.NotifyWebhookFormat, true)
+		_ = saveConfig(m.cfg)
+	case cfgVoiceEnabled:
+		m.cfg.VoiceEnabled = !m.cfg.VoiceEnabled
+		_ = saveConfig(m.cfg)
+	case cfgVoiceBackend:
+		m.cfg.VoiceBackend = cycleVoiceBackend(m.cfg.VoiceBackend, true)
+		m.cfg.VoiceName = defaultVoiceName(m.cfg.VoiceBackend)
 		_ = saveConfig(m.cfg)
 	case cfgGmailAuthBtn:
 		if m.cfg.GmailClientID == "" || m.cfg.GmailClientSecret == "" {
@@ -304,6 +324,12 @@ func (m *configModel) textFieldValue() string {
 		return m.cfg.SMTPPassword
 	case cfgNotifyWebhookURL:
 		return m.cfg.NotifyWebhookURL
+	case cfgVoiceBinary:
+		return m.cfg.VoiceBinary
+	case cfgVoiceSocket:
+		return m.cfg.VoiceSocket
+	case cfgVoiceName:
+		return m.cfg.VoiceName
 	}
 	return ""
 }
@@ -338,7 +364,26 @@ func (m *configModel) applyEdit(val string) {
 		m.cfg.SMTPPassword = val
 	case cfgNotifyWebhookURL:
 		m.cfg.NotifyWebhookURL = val
+	case cfgVoiceBinary:
+		m.cfg.VoiceBinary = val
+	case cfgVoiceSocket:
+		m.cfg.VoiceSocket = val
+	case cfgVoiceName:
+		m.cfg.VoiceName = val
 	}
+}
+
+func cycleVoiceBackend(current string, forward bool) string {
+	if forward {
+		if current == "pocket" {
+			return "kokoro"
+		}
+		return "pocket"
+	}
+	if current == "kokoro" {
+		return "pocket"
+	}
+	return "kokoro"
 }
 
 func cycleProvider(current string, forward bool) string {
@@ -367,17 +412,44 @@ func cycleEmailProvider(current string, forward bool) string {
 }
 
 func (m configModel) View() string {
-	rows := m.buildRows()
-	content := styleTitle.Render("Config") + "\n\n" +
-		strings.Join(rows, "\n") +
-		"\n\n" + styleHelp.Render("↑↓ navigate  •  enter/space select  •  ←→ cycle toggles  •  esc back")
+	width, height := screenWidth(m.width), screenHeight(m.height)
+	rows, index := m.buildRows()
+
+	// Keep the focused field in view; the settings list is taller than most
+	// terminals once every section is expanded.
+	visible := max(1, height-5) // chrome, heading, and its blank line
 	if m.statusMsg != "" {
-		content += "\n" + lipgloss.NewStyle().Foreground(colorDone).Render(m.statusMsg)
+		visible = max(1, visible-2)
 	}
-	return lipgloss.NewStyle().Padding(1, 2).Render(content)
+	scroll := 0
+	if line, ok := index[m.cursor]; ok && line >= visible {
+		scroll = line - visible + 1
+	}
+	scroll = min(scroll, max(0, len(rows)-visible))
+	end := min(len(rows), scroll+visible)
+
+	heading := styleTitle.Render("Settings")
+	if scroll > 0 || end < len(rows) {
+		heading += "  " + styleMuted.Render(fmt.Sprintf("%d–%d of %d", scroll+1, end, len(rows)))
+	}
+	body := heading + "\n\n" + strings.Join(rows[scroll:end], "\n")
+	if m.statusMsg != "" {
+		body += "\n\n" + styleSuccess.Render("✓ "+m.statusMsg)
+	}
+
+	right := "daemon off"
+	if m.daemonRunning {
+		right = fmt.Sprintf("daemon pid %d", m.daemonPID)
+	}
+	return renderScreen(width, height, "Config", right, paddedBody(body), []keyHint{
+		{key: "↑↓", label: "navigate"},
+		{key: "enter", label: "select/edit"},
+		{key: "←→", label: "cycle"},
+		{key: "esc", label: "back"},
+	})
 }
 
-func (m configModel) buildRows() []string {
+func (m configModel) buildRows() ([]string, map[cfgField]int) {
 	lbl := func(s string) string {
 		return lipgloss.NewStyle().Foreground(colorSubtext).Width(18).Render(s)
 	}
@@ -390,10 +462,11 @@ func (m configModel) buildRows() []string {
 		}
 		return lipgloss.NewStyle().Foreground(colorText).Render(val)
 	}
-	sectionHdr := func(title string) string {
-		return "\n  " + lipgloss.NewStyle().Foreground(colorMuted).Render(
-			"── "+title+" "+strings.Repeat("─", 30-len(title)),
-		)
+	auto := func(val string) string {
+		if val == "" {
+			return styleMuted.Render("auto")
+		}
+		return lipgloss.NewStyle().Foreground(colorText).Render(val)
 	}
 
 	type row struct {
@@ -403,6 +476,20 @@ func (m configModel) buildRows() []string {
 	}
 
 	var lines []string
+	index := map[cfgField]int{}
+	add := func(line string) {
+		lines = append(lines, line)
+	}
+	addRow := func(field cfgField, line string) {
+		index[field] = len(lines)
+		lines = append(lines, line)
+	}
+	section := func(title string) {
+		lines = append(lines, "")
+		lines = append(lines, "  "+styleMuted.Render(
+			"── "+title+" "+strings.Repeat("─", max(2, 30-len(title))),
+		))
+	}
 
 	// Core settings
 	coreRows := []row{
@@ -414,32 +501,32 @@ func (m configModel) buildRows() []string {
 		{cfgWorkDir, "Work dir", tv(m.cfg.WorkDir)},
 	}
 	for _, r := range coreRows {
-		lines = append(lines, m.renderRow(r.field, r.label, r.value, lbl))
+		addRow(r.field, m.renderRow(r.field, r.label, r.value, lbl))
 	}
 	if m.cfg.Provider == "local" {
 		val := tv(m.cfg.LocalURL)
 		if m.editing && m.cursor == cfgLocalURL {
 			val = m.input.View()
 		}
-		lines = append(lines, m.renderRowRaw(cfgLocalURL, "Local URL", val, lbl))
+		addRow(cfgLocalURL, m.renderRowRaw(cfgLocalURL, "Local URL", val, lbl))
 	}
 
 	// Email section
-	lines = append(lines, sectionHdr("Email"))
-	lines = append(lines, m.renderRow(cfgEmailMode, "Email mode", tog(emailModeLabel(m.cfg.EmailMode)), lbl))
-	lines = append(lines, m.renderRow(cfgEmailProvider, "Provider", tog(m.cfg.EmailProvider), lbl))
-	lines = append(lines, m.renderRow(cfgFromAddr, "From address", tv(m.cfg.FromAddr), lbl))
+	section("Email")
+	addRow(cfgEmailMode, m.renderRow(cfgEmailMode, "Email mode", tog(emailModeLabel(m.cfg.EmailMode)), lbl))
+	addRow(cfgEmailProvider, m.renderRow(cfgEmailProvider, "Provider", tog(m.cfg.EmailProvider), lbl))
+	addRow(cfgFromAddr, m.renderRow(cfgFromAddr, "From address", tv(m.cfg.FromAddr), lbl))
 
 	if m.cfg.EmailProvider == "gmail" {
-		lines = append(lines, sectionHdr("Gmail OAuth"))
-		lines = append(lines, m.renderRow(cfgGmailClientID, "Client ID", tv(maskKey(m.cfg.GmailClientID)), lbl))
-		lines = append(lines, m.renderRow(cfgGmailClientSecret, "Client secret", tv(maskKey(m.cfg.GmailClientSecret)), lbl))
+		section("Gmail OAuth")
+		addRow(cfgGmailClientID, m.renderRow(cfgGmailClientID, "Client ID", tv(maskKey(m.cfg.GmailClientID)), lbl))
+		addRow(cfgGmailClientSecret, m.renderRow(cfgGmailClientSecret, "Client secret", tv(maskKey(m.cfg.GmailClientSecret)), lbl))
 
 		pollVal := "off"
 		if m.cfg.GmailPollEnabled {
 			pollVal = "on"
 		}
-		lines = append(lines, m.renderRow(cfgGmailPollEnabled, "Inbox polling", tog(pollVal), lbl))
+		addRow(cfgGmailPollEnabled, m.renderRow(cfgGmailPollEnabled, "Inbox polling", tog(pollVal), lbl))
 
 		// Auth button row
 		authStatus := styleMuted.Render("not authenticated")
@@ -447,15 +534,9 @@ func (m configModel) buildRows() []string {
 			authStatus = lipgloss.NewStyle().Foreground(colorDone).Render("✓ authenticated")
 		}
 		btnLabel := lipgloss.NewStyle().Foreground(colorPrimary).Bold(true).Render("[Authenticate Gmail]")
-		btnLine := lbl("Sign in") + authStatus + "  " + btnLabel
-		if m.cursor == cfgGmailAuthBtn {
-			btnLine = lipgloss.NewStyle().
-				Background(colorSelected).Foreground(colorText).Padding(0, 1).
-				Render(fmt.Sprintf("%-18s%s  %s", "Sign in", authStatus, "[Authenticate Gmail]"))
-		}
-		lines = append(lines, "  "+btnLine)
+		addRow(cfgGmailAuthBtn, m.renderRowRaw(cfgGmailAuthBtn, "Sign in", authStatus+"  "+btnLabel, lbl))
 	} else {
-		lines = append(lines, sectionHdr("SMTP"))
+		section("SMTP")
 		smtpRows := []row{
 			{cfgSMTPHost, "SMTP host", tv(m.cfg.SMTPHost)},
 			{cfgSMTPPort, "SMTP port", tv(strconv.Itoa(m.cfg.SMTPPort))},
@@ -463,26 +544,32 @@ func (m configModel) buildRows() []string {
 			{cfgSMTPPass, "SMTP password", tv(maskKey(m.cfg.SMTPPassword))},
 		}
 		for _, r := range smtpRows {
-			lines = append(lines, m.renderRow(r.field, r.label, r.value, lbl))
+			addRow(r.field, m.renderRow(r.field, r.label, r.value, lbl))
 		}
 	}
 
 	// Notifications section
-	lines = append(lines, sectionHdr("Notifications"))
-	lines = append(lines, m.renderRow(cfgNotifyWebhookURL, "Webhook URL", tv(m.cfg.NotifyWebhookURL), lbl))
-	lines = append(lines, m.renderRow(cfgNotifyWebhookFormat, "Webhook format", tog(m.cfg.NotifyWebhookFormat), lbl))
+	section("Notifications")
+	addRow(cfgNotifyWebhookURL, m.renderRow(cfgNotifyWebhookURL, "Webhook URL", tv(m.cfg.NotifyWebhookURL), lbl))
+	addRow(cfgNotifyWebhookFormat, m.renderRow(cfgNotifyWebhookFormat, "Webhook format", tog(m.cfg.NotifyWebhookFormat), lbl))
+
+	// Voice conductor section
+	section("Voice conductor")
+	voiceOn := "off"
+	if m.cfg.VoiceEnabled {
+		voiceOn = "on"
+	}
+	addRow(cfgVoiceEnabled, m.renderRow(cfgVoiceEnabled, "Voice", tog(voiceOn), lbl))
+	addRow(cfgVoiceBackend, m.renderRow(cfgVoiceBackend, "TTS backend", tog(m.cfg.VoiceBackend), lbl))
+	addRow(cfgVoiceName, m.renderRow(cfgVoiceName, "Voice name", tv(m.cfg.VoiceName), lbl))
+	addRow(cfgVoiceBinary, m.renderRow(cfgVoiceBinary, "Helper binary", auto(m.cfg.VoiceBinary), lbl))
+	addRow(cfgVoiceSocket, m.renderRow(cfgVoiceSocket, "Socket", auto(m.cfg.VoiceSocket), lbl))
 
 	// Daemon button
-	lines = append(lines, "")
+	add("")
 	statusStr, btnStr := m.daemonStatusRow()
-	btnLine := lbl("Daemon") + statusStr + "  " + btnStr
-	if m.cursor == cfgDaemonBtn {
-		btnLine = lipgloss.NewStyle().
-			Background(colorSelected).Foreground(colorText).Padding(0, 1).
-			Render(fmt.Sprintf("%-18s%s  %s", "Daemon", statusStr, btnStr))
-	}
-	lines = append(lines, "  "+btnLine)
-	return lines
+	addRow(cfgDaemonBtn, m.renderRowRaw(cfgDaemonBtn, "Daemon", statusStr+"  "+btnStr, lbl))
+	return lines, index
 }
 
 func (m configModel) renderRow(field cfgField, label, value string, lbl func(string) string) string {
@@ -495,9 +582,9 @@ func (m configModel) renderRow(field cfgField, label, value string, lbl func(str
 
 func (m configModel) renderRowRaw(field cfgField, label, val string, lbl func(string) string) string {
 	if m.cursor == field && !m.editing {
-		return "  " + lipgloss.NewStyle().
-			Background(colorSelected).Foreground(colorText).Padding(0, 1).
-			Render(fmt.Sprintf("%-18s%s", label, val))
+		shown := styleTaskTitleSelected.Render(label)
+		gap := max(0, 18-lipgloss.Width(shown))
+		return styleSelectedBar.Render("▌") + " " + shown + strings.Repeat(" ", gap) + val
 	}
 	return "  " + lbl(label) + val
 }

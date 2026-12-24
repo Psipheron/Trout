@@ -18,7 +18,9 @@ func TestToolAllowlistByCategory(t *testing.T) {
 		{CategoryEmail, "search_files", false},
 		{CategoryEmail, "run_command", false},
 		{CategoryEmail, "web_search", false},
-		{CategoryEmail, "list_calendar_events", false},
+		{CategoryEmail, "list_calendar_events", true},
+		{CategoryEmail, "create_calendar_event", true},
+		{CategoryEmail, "update_calendar_event", true},
 
 		{CategoryCalendar, "list_calendar_events", true},
 		{CategoryCalendar, "create_calendar_event", true},
@@ -44,21 +46,24 @@ func TestToolAllowlistByCategory(t *testing.T) {
 }
 
 func TestToolSchemasAreCategoryScoped(t *testing.T) {
-	for _, category := range []Category{CategoryPending, CategoryEmail} {
-		if got := toolSchemasForCategory(category); len(got) != 0 {
-			t.Fatalf("%s task exposed %d tools, want none", category, len(got))
-		}
+	if got := toolSchemasForCategory(CategoryPending); len(got) != 0 {
+		t.Fatalf("pending task exposed %d tools, want none", len(got))
 	}
 
-	calendar := toolSchemasForCategory(CategoryCalendar)
-	if len(calendar) != len(calendarTools) {
-		t.Fatalf("calendar task exposed %d tools, want %d", len(calendar), len(calendarTools))
-	}
-	for _, schema := range calendar {
-		if !calendarTools[schema.Name] {
-			t.Errorf("calendar task exposed out-of-scope tool %q", schema.Name)
+	assertCalendarOnly := func(category Category) {
+		t.Helper()
+		schemas := toolSchemasForCategory(category)
+		if len(schemas) != len(calendarTools) {
+			t.Fatalf("%s task exposed %d tools, want %d", category, len(schemas), len(calendarTools))
+		}
+		for _, schema := range schemas {
+			if !calendarTools[schema.Name] {
+				t.Errorf("%s task exposed out-of-scope tool %q", category, schema.Name)
+			}
 		}
 	}
+	assertCalendarOnly(CategoryEmail)
+	assertCalendarOnly(CategoryCalendar)
 
 	coding := toolSchemasForCategory(CategoryCoding)
 	if len(coding) == 0 {

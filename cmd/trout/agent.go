@@ -44,10 +44,10 @@ func releaseTask(id string) {
 }
 
 func processTask(cfg *Config, task *Task, store *Store) {
-	if isNoReplySender(task) {
-		store.addComment(task.ID, "agent",
-			"*Skipped: email is from a no-reply address — automated messages are not processed.*",
-			nil, nil)
+	if isAutomatedEmailTask(task) {
+		// Automated mail should not consume an agent response. Mark it done
+		// silently so it stops looking actionable without posting a comment.
+		store.markDone(task.ID)
 		return
 	}
 
@@ -129,6 +129,10 @@ func processTask(cfg *Config, task *Task, store *Store) {
 	// Strip file links block (already handled by callLLMLoop / parseAgentResponse)
 	body, emailDraft := parseEmailDraft(raw)
 	applyReplyContext(task, emailDraft)
+	if effectiveCategory(task) == CategoryEmail {
+		// The draft is the actual message; keep the surrounding note short.
+		body = condenseEmailSummary(body)
+	}
 
 	// Email tasks always get a draft, even when the main response forgot the
 	// block or email mode is summary-only.

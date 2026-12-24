@@ -48,6 +48,11 @@ type Executor struct {
 	// agent activity in the TUI.
 	OnToolCall func(description string)
 
+	// Installed .qmd skills, loaded once per executor (one agent run).
+	skills       []skill
+	skillErrs    []error
+	skillsLoaded bool
+
 	// toolCache memoizes cacheableTools calls (name+input -> result) for
 	// the lifetime of this Executor (one agent run). Models frequently
 	// re-issue an identical read-only tool call across rounds — e.g.
@@ -67,6 +72,7 @@ var cacheableTools = map[string]bool{
 	"web_search":           true,
 	"fetch_page":           true,
 	"list_calendar_events": true,
+	"list_skills":          true,
 }
 
 func newExecutor(workspace string) (*Executor, error) {
@@ -216,6 +222,10 @@ func (e *Executor) dispatchTool(name string, input map[string]any, str func(stri
 		return e.googleSearch(str("query"))
 	case "fetch_page":
 		return e.fetchPage(str("url"), str("query"))
+	case "list_skills":
+		return e.listSkills()
+	case "run_skill":
+		return e.runSkill(str("name"), str("query"))
 	case "list_calendar_events":
 		days := 7
 		if v, ok := input["days"].(float64); ok && v > 0 {
@@ -257,6 +267,10 @@ func describeToolCall(name string, str func(string) string) string {
 		return "Searching: " + str("query")
 	case "fetch_page":
 		return "Fetching " + str("url")
+	case "list_skills":
+		return "Listing skills"
+	case "run_skill":
+		return "Running skill " + str("name")
 	case "list_calendar_events":
 		return "Reading calendar events"
 	case "create_calendar_event":

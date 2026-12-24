@@ -7,10 +7,11 @@ A terminal task manager with an AI agent backend. Create tasks, chat with an AI 
 ## Features
 
 - **Task list** — add, delete, cycle status (todo → in progress → done)
-- **Category tabs** — Email, Coding, Calendar, and Other; every task is classified before tools can run
+- **Category tabs** — Email, Coding, Calendar, Other, and Conductor; every task is classified before tools can run
+- **Voice conductor** — talk to Trout in the Conductor tab; a local Swift/FluidAudio helper does on-device Parakeet ASR and Kokoro/PocketTTS while the Go conductor runs the conversation and Trout actions
 - **Chat threads** — each task has a comment thread; reply to the agent and it responds
 - **Unread dot** — `●` indicator on tasks with new agent responses
-- **Scoped agents** — email agents can only draft replies; calendar agents can only use calendar tools
+- **Scoped agents** — email agents can draft replies and use calendar tools; calendar agents can only use calendar tools
 - **Coding delegation** — coding tasks run in a detachable smelt TUI inside `screen`
 - **File viewer** — agent-written files are linked in the thread; browse and view them in-TUI
 - **Sandboxed changes** — edits and commands run in a private mirror; review and approve diffs before they touch the real workspace
@@ -19,6 +20,7 @@ A terminal task manager with an AI agent backend. Create tasks, chat with an AI 
 - **Email replies** — three modes: summary only / draft for approval / auto-send
 - **Google Calendar** — list, create, and update events, plus an 8am daily overview task
 - **Web search** — agent searches Google and reads full page content (via [Flounder](https://github.com/ByteTheBait/Flounder))
+- **qmd skills** — reusable `.qmd` procedures in `~/.task-agent/skills/`; the agent can list and run them, and `K` browses them in the TUI
 - **Multi-provider** — Claude, Gemini, Groq, or any local model (Ollama, LM Studio, etc.)
 
 ## Installation
@@ -33,12 +35,14 @@ go build -o trout ./cmd/trout
 Requires Go 1.21+.
 
 The app lives under `cmd/trout/`, with reusable pieces such as the background
-smelt/screen launcher under `internal/`.
+smelt/screen launcher and the voice-conductor protocol under `internal/`. The
+optional FluidAudio sidecar lives in `voice/`.
 
 Optional runtime dependencies:
 
-- [`smelt`](https://github.com/leonardcser/smelt) and `screen` for Coding-tab delegation
+- [`smelt`](https://github.com/leonardcser/smelt) and GNU screen 5+ for Coding-tab delegation (`brew install screen`). macOS's bundled screen 4.00.03 only renders 16 colors.
 - MXC (`mxc-exec-mac` on macOS) for sandboxed shell commands
+- macOS 14+ and Swift 6.2+ for the optional voice Conductor sidecar (`cd voice && swift build -c release`)
 
 ## Usage
 
@@ -48,13 +52,14 @@ Optional runtime dependencies:
 
 | Key | Action |
 |-----|--------|
-| `1`-`4` | Switch tab: Email, Coding, Calendar, Other |
+| `1`-`5` | Switch tab: Email, Coding, Calendar, Other, Conductor |
 | `tab` / `shift+tab` | Next / previous tab |
 | `n` | New task |
 | `enter` | Open task thread; on Coding, attach to the live smelt screen |
 | `s` | Cycle task status |
 | `d` | Delete task |
 | `R` | Reload tasks from disk |
+| `K` | Browse installed qmd skills |
 | `c` | Open config |
 | `q` | Quit |
 
@@ -80,6 +85,20 @@ Optional runtime dependencies:
 | `esc` | Back to file list |
 | `b` | Back to thread |
 
+**Conductor:**
+
+| Key | Action |
+|-----|--------|
+| `v` | Start the voice helper or toggle the microphone |
+| `i` | Focus the text fallback; `enter` sends, `esc` cancels |
+| `s` | Stop speaking (barge-in) |
+| `r` | Reconnect the voice helper (spawns it if needed) |
+| `tab` / `1`-`5` | Switch tabs (leaving the tab pauses the microphone) |
+| `c` | Voice and provider settings |
+| `q` | Quit |
+
+`./trout --voice` (or `--conductor`) opens Trout directly on the Conductor tab and starts the helper.
+
 ### Config (`c` from task list)
 
 - **Daemon mode** — `nightly` (runs at set time), `responsive` (every 5 min), or `instant` (every 5s)
@@ -87,9 +106,10 @@ Optional runtime dependencies:
 - **Provider** — `claude`, `gemini`, `groq`, `local`
 - **Model** — model name for the selected provider
 - **API key** — provider API key
-- **Work dir** — sandbox directory the agent works in (default `~/.trout/projects/`)
+- **Work dir** — sandbox directory the agent works in (default `~/.task-agent/projects/`)
 - **Local URL** — base URL for local models (default `http://localhost:11434`)
 - **Email** — mode, provider (SMTP or Gmail OAuth), and credentials
+- **Voice** — enable the Conductor voice helper; choose Kokoro or PocketTTS, set the voice name, helper binary, and socket path
 
 ### Daemon
 
@@ -99,7 +119,30 @@ Start/stop the background daemon from the config screen, or manually:
 ./trout --daemon   # run daemon in foreground (for testing)
 ```
 
-The daemon re-execs the binary in the background and saves its PID to `~/.trout/daemon.pid`. Logs are written to `~/.trout/daemon.log`.
+The daemon re-execs the binary in the background and saves its PID to `~/.task-agent/daemon.pid`. Logs are written to `~/.task-agent/daemon.log`.
+
+The daemon stays on the binary it started with. After rebuilding, stop and restart it from the config screen; otherwise new coding tasks keep using the old smelt launcher. Existing `screen` sessions also keep their original environment until smelt exits.
+
+### Voice conductor
+
+The Conductor tab keeps the voice sidecar deliberately small. Trout stays pure Go:
+
+- `internal/conductor/` owns the NDJSON protocol, Unix-socket client, sentence chunker, and short-term conversation history.
+- `voice/` is a standalone SwiftPM executable (`trout-voice`) that owns the microphone, [FluidAudio](https://github.com/FluidInference/FluidAudio) Parakeet EOU streaming ASR, Kokoro/PocketTTS, hardware echo cancellation, and barge-in. Trout defaults to Kokoro `am_puck`; use `c` → Voice conductor → TTS backend to switch to `pocket`, or set a different voice name (`af_heart`, `af_bella`, `am_puck`, … for Kokoro; `alba`, `anna`, `jane`, … for PocketTTS).
+
+Build the helper once:
+
+```bash
+cd voice
+swift build -c release
+# .build/release/trout-voice
+```
+
+Trout finds the helper next to its binary, in `voice/.build/release/`, on `PATH`, or via `TROUT_VOICE_BIN`. Enable voice in `c` → Voice conductor, then open the Conductor tab. The helper is spawned on demand and kept warm; it listens on `~/.task-agent/voice.sock` and logs to `~/.task-agent/voice.sock.log`. First launch downloads and compiles the CoreML models (several hundred MB) and macOS asks for microphone access for your terminal; the TUI shows loading status while that happens.
+
+Protocol (newline-delimited JSON, server → Trout): `partial`, `eou`, `status`, `ready`, `level`, `spoken`, `error`. Client → server: `speak`, `speak_end`, `stop`, `listen`, `ping`, `shutdown`. Normal replies are sent as one utterance so TTS keeps sentence prosody; very long replies are split at sentence boundaries and queued into the selected backend. Any partial transcript immediately flushes playback so you can interrupt mid-sentence. Before speech, markdown is stripped and numeric clock times are rewritten as words (`8:30` and `3:04 PM` become `eight thirty` and `three oh four p m`; ISO timestamps become a spoken date and time).
+
+The conductor's tools are limited to Trout actions: list/read/create tasks, set status, stop a running agent, send a new instruction to a task's agent, tail an agent's latest output, approve or reject pending sandbox changes, send a pending email draft, list/create calendar events, and web search. Coding tasks are delegated to a controllable smelt session, so the conductor can cancel the active turn, resume the saved session, queue a replacement prompt, and report live assistant text and tool names without exposing shell commands or model reasoning. It never gets a shell or file access — those stay in normal coding tasks.
 
 ## AI Agent
 
@@ -116,6 +159,8 @@ The agent runs an agentic loop with these tools. The loop stops if the model rep
 | `import_folder` | Stage a real folder under `imported/<name>` in the sandbox |
 | `web_search` | Search Google and return titles, URLs, and snippets |
 | `fetch_page` | Fetch any URL and return its text content |
+| `list_skills` | List installed `.qmd` skills, descriptions, and triggers |
+| `run_skill` | Run an installed skill by name, with an optional query |
 | `list_calendar_events` | List upcoming Google Calendar events |
 | `create_calendar_event` | Create a new Google Calendar event |
 | `update_calendar_event` | Update an existing Google Calendar event |
@@ -128,20 +173,45 @@ To work on a folder outside the workspace, `search_files` locates it and `import
 
 **Project convention:** The agent creates `projects/<name>/` inside the workspace for code.
 
+### Skills
+
+Skills are reusable procedures stored as `.qmd` files in `~/.task-agent/skills/`. The directory and a few examples are created on first use. Press `K` from the task list to browse them (`enter` for details, `r` to reload after editing).
+
+A skill is YAML frontmatter, optional prose, then optional fenced shell chunks:
+
+````qmd
+---
+name: gh_issues
+description: List open GitHub issues for this repo
+triggers: [issues, github, gh]
+---
+
+List the open issues, then summarize them by priority.
+
+```{sh}
+gh issue list --limit 20
+```
+````
+
+- `{query}` in a shell chunk is substituted as one shell-quoted word, so leave it bare (`cmd {query}`, not `cmd '{query}'`). Chunks run in order; output does not pipe between them.
+- A skill with no chunks is prompt-only: its prose is expanded with `{input}` (or `{query}`) and handed back to the model. When a skill has both, the prose and the chunk output are returned together.
+- Only fenced blocks marked ```` ```{sh} ```` or ```` ```{bash} ```` are executable. A plain ```` ```sh ```` fence stays in the prose, so a skill can document its own syntax.
+- Skills run with the same sandbox, approval, and 30s command timeout as `run_command`. They are available to Coding (executor fallback) and Other tasks; Email, Calendar, and unclassified tasks cannot run them.
+
 ## Tabs, classification and coding delegation
 
 New tasks are classified by the configured model into **Email**, **Coding**, **Calendar**, or **Other**. The task waits in Other while classification runs, then moves to its tab. Classification must succeed before any tool can run; if it fails, the task is blocked and reports the error.
 
 - **Email** — Gmail-polled tasks go here directly. Every email task is required to produce a draft, even in summary-only mode; replies are threaded, while tasks you create yourself become new outbound emails.
-- **Coding** — the daemon starts a smelt session inside a detached `screen` server, with the target project as its working directory. Press `enter` on the Coding tab to attach to the live smelt TUI (works while it is still running). Detach with `Ctrl-A D` to return to trout. This is intentionally a background smelt TUI rather than `smelt --headless`, because a headless smelt holds the session lock and cannot be resumed concurrently.
+- **Coding** — the daemon starts a smelt session inside a detached `screen` server, with the target project as its working directory. Press `enter` on the Coding tab to attach to the live smelt TUI (works while it is still running). Detach with `Ctrl-A D` to return to trout; resumed sessions are relaunched inside `screen` too, so the same detach key always works. To quit smelt entirely, type `/quit` (or `/exit`) at its prompt; pressing `enter` on the Coding tab afterward resumes the saved session. Trout uses GNU screen 5+ with `truecolor on` and `SMELT_COLOR=truecolor`; screen 4 falls back to a 256-color request but macOS's 4.00.03 still reduces that to 16 colors. This is intentionally a background smelt TUI rather than `smelt --headless`, because a headless smelt holds the session lock and cannot be resumed concurrently.
 - **Calendar** — calendar tasks plus a daily overview task created at 8am local time (or when the daemon next starts after 8am).
 - **Other** — everything else, including tasks waiting for classification.
 
 Tool access is scoped by category and enforced both in the tool schemas sent to the model and again in the executor:
 
-- **Email** — no tools. Email agents only produce a reviewable draft and cannot search or read files, run commands, browse, or use calendar tools.
-- **Calendar** — only the three calendar tools. File, host-search, shell, import, and web tools are blocked.
-- **Coding** — delegated to smelt. If trout's executor is used as a fallback, it may use file, shell, search, web, and import tools, but not calendar tools.
+- **Email** — calendar tools only. Email agents can check availability, avoid conflicts, and create/update events requested by an email, then produce a reviewable draft. File, host-search, shell, import, web, and skill tools are blocked.
+- **Calendar** — only the three calendar tools. File, host-search, shell, import, web, and skill tools are blocked.
+- **Coding** — delegated to smelt. If trout's executor is used as a fallback, it may use file, shell, search, web, import, and skill tools, but not calendar tools.
 - **Other** — the full toolset.
 
 ## Email integration
@@ -154,7 +224,9 @@ Set **Email mode** in config:
 
 ### Gmail OAuth
 
-Set **Email provider** to `gmail`, enter your OAuth client ID and secret, then authenticate from the config screen. The agent will poll your primary inbox and create tasks from incoming emails, skipping no-reply senders, bulk mail, and anything with a `List-Unsubscribe` header.
+Set **Email provider** to `gmail`, enter your OAuth client ID and secret, then authenticate from the config screen. The agent polls your primary inbox and skips automated mail: no-reply/notification addresses, bulk/list headers, `Auto-Submitted`, `List-Unsubscribe`, campaign/feedback headers, and common welcome/verification notifications.
+
+Replies use the original message's `In-Reply-To`, `References`, and Gmail `threadId`, so sent messages stay in the existing Gmail conversation. Subjects are normalized to a single `Re:` prefix.
 
 ### SMTP
 
@@ -166,7 +238,7 @@ Requires Gmail OAuth to be set up (the Calendar scope is requested at the same t
 
 ## Data storage
 
-All data lives in `~/.trout/`:
+All data lives in `~/.task-agent/`:
 
 | Path | Contents |
 |------|----------|
@@ -178,6 +250,7 @@ All data lives in `~/.trout/`:
 | `calendar_digest.json` | Date of the last 8am calendar overview |
 | `oauth_token.json` | Gmail/Calendar OAuth token |
 | `projects/` | Default agent workspace |
+| `skills/` | User-editable `.qmd` skills (seeded with examples on first use) |
 | `sandboxes/` | Per-task sandbox mirrors and pending diffs |
 | `smelt/` | Prompts and session metadata for delegated coding tasks |
 
@@ -196,3 +269,4 @@ All data lives in `~/.trout/`:
 - [Lip Gloss](https://github.com/charmbracelet/lipgloss) — terminal styling
 - [Bubbles](https://github.com/charmbracelet/bubbles) — textinput, textarea, viewport
 - [Glamour](https://github.com/charmbracelet/glamour) — markdown rendering in terminal
+- [yaml.v3](https://gopkg.in/yaml.v3) — `.qmd` skill frontmatter parsing

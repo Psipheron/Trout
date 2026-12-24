@@ -126,6 +126,21 @@ var toolSchemas = []toolSchema{
 		Required: []string{"url"},
 	},
 	{
+		Name:        "list_skills",
+		Description: "List reusable .qmd skills installed in the skills directory, with their descriptions and trigger words.",
+		Properties:  map[string]any{},
+		Required:    []string{},
+	},
+	{
+		Name:        "run_skill",
+		Description: "Run an installed .qmd skill by name. Shell chunks execute in the workspace; prompt-only skills return instructions to follow. Call list_skills first if unsure which skills exist.",
+		Properties: map[string]any{
+			"name":  map[string]any{"type": "string", "description": "Skill name, e.g. \"explore\" or \"recent_commits\"."},
+			"query": map[string]any{"type": "string", "description": "Optional input passed to the skill as {query} (shell chunks) or {input} (prose)."},
+		},
+		Required: []string{"name"},
+	},
+	{
 		Name:        "list_calendar_events",
 		Description: "List upcoming Google Calendar events (start, title, location, description).",
 		Properties: map[string]any{
@@ -176,7 +191,7 @@ func toolSchemasForCategory(category Category) []toolSchema {
 
 // ── system prompt ─────────────────────────────────────────────────────────────
 
-func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category Category) string {
+func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category Category, skills []skill) string {
 	var b strings.Builder
 	b.WriteString("You are a task agent. ")
 	fmt.Fprintf(&b, "Sandbox workspace: %s\n", workspace)
@@ -184,9 +199,11 @@ func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category 
 
 	switch category {
 	case CategoryEmail:
-		b.WriteString("You are the email agent. You have no tools in this scope: do not search or read files, inspect the host, run commands, browse, or touch the calendar. ")
-		b.WriteString("Work only from the task text below and write a reviewable email draft. ")
-		b.WriteString("If information is missing, say so in the draft instead of trying to look it up.\n\n")
+		b.WriteString("You are the email agent. You may use only the calendar tools: use them to check availability, avoid conflicts, or create/update events requested by the email. ")
+		b.WriteString("Do not search or read files, inspect the host, run commands, browse, or use web tools; those are out of scope and will be blocked. ")
+		b.WriteString("Work from the task text and calendar information, then write a reviewable email draft. ")
+		b.WriteString("Keep your written summary to one or two plain sentences (under 40 words): no headings, bullet lists, or restating the email. ")
+		b.WriteString("If non-calendar information is missing, say so in the draft instead of trying to look it up.\n\n")
 	case CategoryCalendar:
 		b.WriteString("You are the calendar agent. You may use only the calendar tools. ")
 		b.WriteString("File searches, file reads/writes, host searches, shell commands, imports, and web tools are out of scope and will be blocked. ")
@@ -201,6 +218,21 @@ func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category 
 		b.WriteString("search_files locates file and directory names on the real computer. To work on a folder it finds, call import_folder with that path: the folder is staged under imported/<name> in the sandbox, where read_file, write_file, list_files, and run_command can use it. Approved changes are written back to the original folder.\n\n")
 	}
 
+	if len(skills) > 0 && toolAllowedForCategory(category, "run_skill") {
+		fmt.Fprintf(&b, "**Skills** — reusable procedures installed in %s:\n", skillsDir())
+		for _, s := range skills {
+			fmt.Fprintf(&b, "- %s — %s", s.Name, s.Description)
+			if len(s.Triggers) > 0 {
+				fmt.Fprintf(&b, " (triggers: %s)", strings.Join(s.Triggers, ", "))
+			}
+			if len(s.Chunks) == 0 {
+				b.WriteString(" [prompt only]")
+			}
+			b.WriteString("\n")
+		}
+		b.WriteString("Call run_skill with the skill name and an optional query when a task matches. Shell chunks run in the workspace; prompt-only skills return instructions to follow. Call list_skills to reload the list.\n\n")
+	}
+
 	b.WriteString("**Current task:**\n")
 	fmt.Fprintf(&b, "Title: %s\n", task.Title)
 	if task.Description != "" {
@@ -210,9 +242,9 @@ func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category 
 
 	if category == CategoryEmail {
 		if isInboundEmailTask(task) {
-			b.WriteString("Write a clear summary, then include the required reply draft block below. Do not claim to have inspected files or run commands.\n")
+			b.WriteString("Write a one-sentence summary, then include the required reply draft block below. Do not claim to have inspected files or run commands.\n")
 		} else {
-			b.WriteString("Write a clear summary, then include the required email draft block below. Do not claim to have inspected files or run commands.\n")
+			b.WriteString("Write a one-sentence summary, then include the required email draft block below. Do not claim to have inspected files or run commands.\n")
 		}
 	} else {
 		b.WriteString("Complete the task using tools, then write a clear summary. ")
@@ -231,16 +263,18 @@ func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category 
 			if sender == "" {
 				sender = "the original sender"
 			}
-			fmt.Fprintf(&b, "\nThis is an inbound email task — you MUST reply to %s, subject \"Re: %s\". ", sender, task.Title)
+			fmt.Fprintf(&b, "\nThis is an inbound email task — you MUST reply to %s, subject \"%s\". ", sender, replySubject(task.Title))
+			b.WriteString("Keep the draft short: plain text, at most four short paragraphs (about 100 words), no headings or bullet lists. ")
 			b.WriteString("Append the draft in this exact block:\n")
 			b.WriteString("<!-- task-agent-email\nto: sender@example.com\nsubject: Re: Original Subject\n---\nReply body here.\n-->\n")
 		case category == CategoryEmail:
 			b.WriteString("\nThis is a direct email request from the user — compose a new email that fulfils it. ")
 			b.WriteString("Choose the recipient and a fitting subject from the request. Do not assume the user sent the original message, and do not prefix the subject with \"Re:\" unless the user explicitly asks for a reply. ")
+			b.WriteString("Keep the draft short: plain text, at most four short paragraphs (about 100 words), no headings or bullet lists. ")
 			b.WriteString("Append the draft in this exact block:\n")
 			b.WriteString("<!-- task-agent-email\nto: recipient@example.com\nsubject: A clear subject\n---\nEmail body here.\n-->\n")
 		case sender != "":
-			fmt.Fprintf(&b, "\nThis task is about an email — you MUST reply to %s, subject \"Re: %s\". ", sender, task.Title)
+			fmt.Fprintf(&b, "\nThis task is about an email — you MUST reply to %s, subject \"%s\". ", sender, replySubject(task.Title))
 			b.WriteString("Append the draft in this exact block:\n")
 			b.WriteString("<!-- task-agent-email\nto: sender@example.com\nsubject: Re: Original Subject\n---\nReply body here.\n-->\n")
 		default:
@@ -258,18 +292,60 @@ func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category 
 
 // ── main dispatcher ───────────────────────────────────────────────────────────
 
+// toolLoop is the provider-independent shape of an agent run. Task agents build
+// it around a sandbox Executor; the voice conductor builds it around its own
+// small Trout-action dispatcher.
+type toolLoop struct {
+	System       string
+	Messages     []llmMessage
+	Tools        []toolSchema
+	Dispatch     func(name string, input map[string]any) (string, error)
+	WrittenFiles func() []string
+}
+
 // callLLMLoop runs the full agentic loop: tool calls → execute → results → repeat.
 // Returns the final text response and any files the agent wrote.
 func callLLMLoop(cfg *Config, task *Task, exec *Executor) (string, []string, error) {
 	if exec.category == "" || exec.category == CategoryPending {
 		return "", nil, fmt.Errorf("task must be classified before tools can run")
 	}
-	switch cfg.Provider {
-	case "claude":
-		return claudeAgentLoop(cfg, task, exec)
-	default:
-		return openaiAgentLoop(cfg, task, exec)
+	loop := toolLoop{
+		System:       buildAgentSystemPrompt(cfg, task, exec.workspace, exec.category, exec.promptSkills()),
+		Messages:     buildMessages(task),
+		Tools:        toolSchemasForCategory(exec.category),
+		Dispatch:     exec.Dispatch,
+		WrittenFiles: func() []string { return exec.written },
 	}
+	if cfg.Provider == "claude" {
+		return runClaudeToolLoop(cfg, loop)
+	}
+	return runOpenAIToolLoop(cfg, loop)
+}
+
+// callConductorLoop gives the voice conductor an agentic turn without a sandbox
+// or task scope. Its dispatcher is limited to explicit Trout actions.
+func callConductorLoop(cfg *Config, system string, messages []llmMessage, tools []toolSchema, dispatch func(string, map[string]any) (string, error)) (string, error) {
+	if cfg == nil {
+		return "", fmt.Errorf("no config available")
+	}
+	if cfg.APIKey == "" && cfg.Provider != "local" {
+		return "", fmt.Errorf("no API key set for provider %q — open config with 'c'", cfg.Provider)
+	}
+	loop := toolLoop{
+		System:       system,
+		Messages:     messages,
+		Tools:        tools,
+		Dispatch:     dispatch,
+		WrittenFiles: func() []string { return nil },
+	}
+	var reply string
+	var err error
+	if cfg.Provider == "claude" {
+		reply, _, err = runClaudeToolLoop(cfg, loop)
+	} else {
+		reply, _, err = runOpenAIToolLoop(cfg, loop)
+	}
+	return reply, err
 }
 
 // ── Claude agent loop ─────────────────────────────────────────────────────────
@@ -298,17 +374,27 @@ type claudeMsg struct {
 }
 
 func claudeAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string, error) {
-	system := buildAgentSystemPrompt(cfg, task, exec.workspace, exec.category)
+	return runClaudeToolLoop(cfg, toolLoop{
+		System:       buildAgentSystemPrompt(cfg, task, exec.workspace, exec.category, exec.promptSkills()),
+		Messages:     buildMessages(task),
+		Tools:        toolSchemasForCategory(exec.category),
+		Dispatch:     exec.Dispatch,
+		WrittenFiles: func() []string { return exec.written },
+	})
+}
+
+func runClaudeToolLoop(cfg *Config, loop toolLoop) (string, []string, error) {
+	system := loop.System
 
 	// seed conversation from prior comments
 	var messages []claudeMsg
-	for _, m := range buildMessages(task) {
+	for _, m := range loop.Messages {
 		messages = append(messages, claudeMsg{Role: m.Role, Content: m.Content})
 	}
 
 	// build tool definitions for Claude, limited to this category's scope
 	var tools []any
-	for _, s := range toolSchemasForCategory(exec.category) {
+	for _, s := range loop.Tools {
 		tools = append(tools, map[string]any{
 			"name":         s.Name,
 			"description":  s.Description,
@@ -380,7 +466,7 @@ func claudeAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 			text := strings.TrimSpace(strings.Join(textParts, "\n"))
 			body, files := parseAgentResponse(text)
 			// Also include files the executor tracked (written via write_file)
-			files = mergeFiles(files, exec.written)
+			files = mergeFiles(files, loop.WrittenFiles())
 			return body, files, nil
 		}
 
@@ -396,7 +482,7 @@ func claudeAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 				return repeatedToolCallMessage(tc.Name, inputMap), nil, nil
 			}
 
-			result, err := exec.Dispatch(tc.Name, inputMap)
+			result, err := loop.Dispatch(tc.Name, inputMap)
 			isErr := err != nil
 			content := result
 			if isErr {
@@ -433,18 +519,28 @@ type oaiToolCall struct {
 }
 
 func openaiAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string, error) {
+	return runOpenAIToolLoop(cfg, toolLoop{
+		System:       buildAgentSystemPrompt(cfg, task, exec.workspace, exec.category, exec.promptSkills()),
+		Messages:     buildMessages(task),
+		Tools:        toolSchemasForCategory(exec.category),
+		Dispatch:     exec.Dispatch,
+		WrittenFiles: func() []string { return exec.written },
+	})
+}
+
+func runOpenAIToolLoop(cfg *Config, loop toolLoop) (string, []string, error) {
 	baseURL := openaiBaseURL(cfg)
-	system := buildAgentSystemPrompt(cfg, task, exec.workspace, exec.category)
+	system := loop.System
 
 	// seed with system + conversation history
 	messages := []openAIMsg{{Role: "system", Content: system}}
-	for _, m := range buildMessages(task) {
+	for _, m := range loop.Messages {
 		messages = append(messages, openAIMsg{Role: m.Role, Content: m.Content})
 	}
 
 	// build OpenAI-format tools, limited to this category's scope
 	var tools []any
-	for _, s := range toolSchemasForCategory(exec.category) {
+	for _, s := range loop.Tools {
 		tools = append(tools, map[string]any{
 			"type": "function",
 			"function": map[string]any{
@@ -502,7 +598,7 @@ func openaiAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 				text = strings.TrimSpace(s)
 			}
 			body, files := parseAgentResponse(text)
-			files = mergeFiles(files, exec.written)
+			files = mergeFiles(files, loop.WrittenFiles())
 			return body, files, nil
 		}
 
@@ -514,7 +610,7 @@ func openaiAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string,
 				return repeatedToolCallMessage(tc.Function.Name, inputMap), nil, nil
 			}
 
-			result, err := exec.Dispatch(tc.Function.Name, inputMap)
+			result, err := loop.Dispatch(tc.Function.Name, inputMap)
 			content := result
 			if err != nil {
 				content = err.Error()

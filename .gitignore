@@ -3,3 +3,5 @@ tasks.json
 config.json
 .task-agent.pid
 daemon.pid
+voice/.build/
+voice/.swiftpm/

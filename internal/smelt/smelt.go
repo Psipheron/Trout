@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -33,13 +34,36 @@ func FindBinary() (string, error) {
 	return "", fmt.Errorf("smelt binary not found in PATH")
 }
 
-// FindScreen locates the screen multiplexer.
+// FindScreen locates the screen multiplexer. Prefer screen 5+ when present:
+// macOS ships screen 4.00.03, which collapses truecolor and 256-color output
+// to 16 colors.
 func FindScreen() (string, error) {
-	p, err := exec.LookPath("screen")
-	if err != nil {
-		return "", fmt.Errorf("screen binary not found — install screen to run background smelt sessions")
+	var candidates []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		candidates = append(candidates, p)
 	}
-	return p, nil
+	for _, p := range []string{"/opt/homebrew/bin/screen", "/usr/local/bin/screen"} {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			add(p)
+		}
+	}
+	if p, err := exec.LookPath("screen"); err == nil {
+		add(p)
+	}
+	if len(candidates) == 0 {
+		return "", fmt.Errorf("screen binary not found — install GNU screen 5+ to run background smelt sessions")
+	}
+	for _, p := range candidates {
+		if screenMajorVersion(p) >= 5 {
+			return p, nil
+		}
+	}
+	return candidates[0], nil
 }
 
 // ScreenExists reports whether the named screen session is still alive.
@@ -66,14 +90,96 @@ func ScreenExists(name string) bool {
 	return false
 }
 
+const screenTerm = "screen-256color"
+
 // StartScreen launches smelt inside a detached screen session. smelt gets a
-// real PTY, so attaching later shows the live TUI and allows steering.
+// real PTY, so attaching later shows the live TUI and allows steering. The
+// control server lets the conductor cancel, re-prompt, and tail the session.
 func StartScreen(screenBin, smeltBin, name, project, promptPath string) (string, error) {
 	_ = exec.Command(screenBin, "-S", name, "-X", "quit").Run()
-	cmd := exec.Command(screenBin, "-dmS", name, smeltBin, "-C", project, "--prompt-file", promptPath)
-	cmd.Dir = project
+	cmd, cleanup := newScreenCommand(screenBin, name, project, smeltBin, "-C", project, "--control", "--prompt-file", promptPath)
+	defer cleanup()
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
+}
+
+// StartResumeScreen reopens a saved smelt session inside a detached screen
+// session. Running resumes through screen too keeps Ctrl-A D available; the
+// TUI can be detached without quitting smelt.
+func StartResumeScreen(screenBin, smeltBin, name, project, sessionID string) (string, error) {
+	_ = exec.Command(screenBin, "-S", name, "-X", "quit").Run()
+	cmd, cleanup := newScreenCommand(screenBin, name, project, smeltBin, "-C", project, "--control", "-r", sessionID)
+	defer cleanup()
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// newScreenCommand starts a detached screen window. Screen 5 gets an explicit
+// `truecolor on` config and SMELT_COLOR=truecolor; older screens fall back to a
+// 256-color request (macOS's screen 4.00.03 still reduces that to 16 colors).
+func newScreenCommand(screenBin, name, project, smeltBin string, smeltArgs ...string) (*exec.Cmd, func()) {
+	args := []string{}
+	cleanup := func() {}
+	truecolor := screenMajorVersion(screenBin) >= 5
+	if truecolor {
+		if rc, rcCleanup, ok := truecolorScreenConfig(); ok {
+			args = append(args, "-c", rc)
+			cleanup = rcCleanup
+		} else {
+			truecolor = false
+		}
+	}
+	args = append(args, "-T", screenTerm, "-dmS", name, smeltBin)
+	args = append(args, smeltArgs...)
+	cmd := exec.Command(screenBin, args...)
+	cmd.Dir = project
+	cmd.Env = os.Environ()
+	if os.Getenv("SMELT_COLOR") == "" {
+		if truecolor {
+			cmd.Env = append(cmd.Env, "SMELT_COLOR=truecolor")
+		} else {
+			cmd.Env = append(cmd.Env, "SMELT_COLOR=256")
+		}
+	}
+	return cmd, cleanup
+}
+
+// truecolorScreenConfig returns a stable screenrc enabling truecolor. It must
+// outlive the screen command: screen forks before reading the file, so deleting
+// it immediately after CombinedOutput can make the child exit.
+func truecolorScreenConfig() (string, func(), bool) {
+	path := filepath.Join(os.TempDir(), "trout-screenrc")
+	const content = "truecolor on\n"
+	if data, err := os.ReadFile(path); err == nil && string(data) == content {
+		return path, func() {}, true
+	}
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		return "", func() {}, false
+	}
+	return path, func() {}, true
+}
+
+// screenMajorVersion returns the major version reported by `screen
+// --version`, or 0 when it cannot be determined.
+func screenMajorVersion(screenBin string) int {
+	out, err := exec.Command(screenBin, "--version").Output()
+	if err != nil {
+		return 0
+	}
+	return parseScreenMajorVersion(string(out))
+}
+
+func parseScreenMajorVersion(output string) int {
+	fields := strings.Fields(output)
+	for i, field := range fields {
+		if field != "version" || i+1 >= len(fields) {
+			continue
+		}
+		major := strings.SplitN(fields[i+1], ".", 2)[0]
+		n, _ := strconv.Atoi(major)
+		return n
+	}
+	return 0
 }
 
 // AttachCommand returns the command that attaches to a screen session.
@@ -83,16 +189,6 @@ func AttachCommand(name string) (*exec.Cmd, error) {
 		return nil, err
 	}
 	return exec.Command(screen, "-r", name), nil
-}
-
-// ResumeCommand returns the command that opens a saved smelt session in the
-// normal TUI. Used when the background screen session has ended.
-func ResumeCommand(sessionID, project string) (*exec.Cmd, error) {
-	bin, err := FindBinary()
-	if err != nil {
-		return nil, err
-	}
-	return exec.Command(bin, "-C", project, "-r", sessionID), nil
 }
 
 type runtimeStatus struct {

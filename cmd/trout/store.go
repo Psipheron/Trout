@@ -378,6 +378,42 @@ func (s *Store) markInProgress(id string) *Task {
 	return target
 }
 
+// markDone transitions a task to done and returns its fresh pointer.
+func (s *Store) markDone(id string) *Task {
+	var target *Task
+	fresh, _ := mutateStore(func(fresh *Store) {
+		for _, t := range fresh.Tasks {
+			if t.ID == id {
+				t.Status = StatusDone
+				target = t
+				break
+			}
+		}
+	})
+	if fresh != nil {
+		s.Tasks = fresh.Tasks
+	}
+	return target
+}
+
+// setStatus sets a task to an exact status and returns its fresh pointer.
+func (s *Store) setStatus(id string, status Status) *Task {
+	var target *Task
+	fresh, _ := mutateStore(func(fresh *Store) {
+		for _, t := range fresh.Tasks {
+			if t.ID == id {
+				t.Status = status
+				target = t
+				break
+			}
+		}
+	})
+	if fresh != nil {
+		s.Tasks = fresh.Tasks
+	}
+	return target
+}
+
 func (s *Store) addComment(taskID, author, body string, files []string, draft *EmailDraft) *Task {
 	return s.addCommentWithChanges(taskID, author, body, files, draft, nil)
 }

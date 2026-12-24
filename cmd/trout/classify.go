@@ -125,7 +125,7 @@ func findProjectDirectory(name string) string {
 			found, _ := walkHostSearch(root, name, "dir", 50)
 			results = append(results, found...)
 			for _, r := range found {
-				if strings.EqualFold(filepath.Base(r.Path), name) {
+				if strings.EqualFold(filepath.Base(r.Path), name) && existingDir(r.Path) {
 					return r.Path
 				}
 			}
@@ -134,7 +134,7 @@ func findProjectDirectory(name string) string {
 
 	best := ""
 	for _, r := range results {
-		if !r.IsDir || !strings.EqualFold(filepath.Base(r.Path), name) {
+		if !r.IsDir || !strings.EqualFold(filepath.Base(r.Path), name) || !existingDir(r.Path) {
 			continue
 		}
 		if best == "" || len(r.Path) < len(best) {
@@ -145,11 +145,16 @@ func findProjectDirectory(name string) string {
 		return best
 	}
 	for _, r := range results {
-		if r.IsDir && (best == "" || len(r.Path) < len(best)) {
+		if r.IsDir && existingDir(r.Path) && (best == "" || len(r.Path) < len(best)) {
 			best = r.Path
 		}
 	}
 	return best
+}
+
+func existingDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 func projectSearchRoots(home string) []string {

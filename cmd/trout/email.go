@@ -212,13 +212,123 @@ func smtpSend(c *smtp.Client, user, pass, host, from string, to []string, msg []
 	return err
 }
 
-// isNoReplyAddress returns true if an address string looks like an automated sender.
+// isNoReplyAddress returns true if an address string looks like an automated
+// sender. It checks the local part and common notification subdomains.
 func isNoReplyAddress(addr string) bool {
-	lower := strings.ToLower(addr)
-	return strings.Contains(lower, "no-reply") ||
-		strings.Contains(lower, "noreply") ||
-		strings.Contains(lower, "do-not-reply") ||
-		strings.Contains(lower, "donotreply")
+	raw := strings.ToLower(strings.TrimSpace(addr))
+	if raw == "" {
+		return false
+	}
+	parsed := raw
+	if a, err := mail.ParseAddress(addr); err == nil {
+		parsed = strings.ToLower(a.Address)
+	}
+	for _, marker := range []string{"no-reply", "noreply", "do-not-reply", "donotreply"} {
+		if strings.Contains(parsed, marker) {
+			return true
+		}
+	}
+
+	at := strings.LastIndex(parsed, "@")
+	if at < 0 {
+		return false
+	}
+	local := parsed[:at]
+	domain := parsed[at+1:]
+	if plus := strings.Index(local, "+"); plus >= 0 {
+		local = local[:plus]
+	}
+	local = strings.Trim(local, "._-")
+
+	automated := map[string]bool{
+		"alert": true, "alerts": true, "automated": true, "automation": true,
+		"bounce": true, "bounces": true, "bot": true, "digest": true,
+		"endpoint": true, "mailer-daemon": true, "marketing": true,
+		"news": true, "newsletter": true, "notification": true, "notifications": true,
+		"notify": true, "postmaster": true, "promo": true, "promotions": true,
+		"robot": true, "system": true, "update": true, "updates": true,
+	}
+	if automated[local] {
+		return true
+	}
+	for _, prefix := range []string{"no-reply", "noreply", "notification", "notify", "alert", "update", "newsletter", "marketing", "promo", "digest", "automated", "bounce"} {
+		if strings.HasPrefix(local, prefix+"-") || strings.HasPrefix(local, prefix+"_") || strings.HasPrefix(local, prefix+".") {
+			return true
+		}
+	}
+	for _, prefix := range []string{"news.", "notifications.", "notify.", "alerts.", "updates.", "marketing."} {
+		if strings.HasPrefix(domain, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAutomatedEmail reports whether a Gmail message is automated or a
+// notification rather than a person who expects a reply. headers must use
+// lowercase names.
+func isAutomatedEmail(from string, headers map[string]string) (bool, string) {
+	if isNoReplyAddress(from) {
+		return true, "automated sender"
+	}
+	precedence := strings.ToLower(strings.TrimSpace(headers["precedence"]))
+	if precedence == "bulk" || precedence == "list" || precedence == "junk" {
+		return true, "precedence " + precedence
+	}
+	if auto := strings.TrimSpace(headers["auto-submitted"]); auto != "" && !strings.EqualFold(auto, "no") {
+		return true, "auto-submitted"
+	}
+	for _, name := range []string{
+		"list-unsubscribe", "list-id", "feedback-id", "x-ses-outgoing",
+		"x-campaign", "x-campaign-id", "x-mailchimp-campaign",
+		"x-auto-response-suppress",
+	} {
+		if strings.TrimSpace(headers[name]) != "" {
+			return true, name
+		}
+	}
+	return false, ""
+}
+
+// isAutomatedEmailTask is the processTask-side guard for tasks created before
+// the polling filters were broadened. It only applies to inbound email tasks.
+func isAutomatedEmailTask(task *Task) bool {
+	if task == nil || !isInboundEmailTask(task) {
+		return false
+	}
+	if isNoReplySender(task) {
+		return true
+	}
+	title := strings.ToLower(strings.TrimSpace(task.Title))
+	for _, prefix := range []string{
+		"verify your email", "confirm your email", "your verification code",
+		"password reset", "security alert", "new sign-in",
+	} {
+		if strings.HasPrefix(title, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// replySubject returns a single Re: prefix, avoiding "Re: Re: ..." when the
+// original task title already contains one.
+func replySubject(subject string) string {
+	s := strings.TrimSpace(subject)
+	for {
+		lower := strings.ToLower(s)
+		switch {
+		case strings.HasPrefix(lower, "re:"):
+			s = strings.TrimSpace(s[3:])
+		case strings.HasPrefix(lower, "re :"):
+			s = strings.TrimSpace(s[4:])
+		default:
+			if s == "" {
+				return "Re:"
+			}
+			return "Re: " + s
+		}
+	}
 }
 
 // envelopeAddress extracts the bare address from a "Name <addr>" value for
@@ -287,6 +397,59 @@ func applyReplyContext(task *Task, draft *EmailDraft) {
 	if draft.ThreadID == "" {
 		draft.ThreadID = meta.ThreadID
 	}
+	if draft.Subject != "" {
+		draft.Subject = replySubject(draft.Subject)
+	}
+}
+
+// condenseEmailSummary trims an email agent's prose response into the short
+// note that suits a mail thread. The draft block carries the actual message,
+// so headings, bullets, and restated context only add noise.
+func condenseEmailSummary(body string) string {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return body
+	}
+
+	var kept []string
+	for _, raw := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		// Drop markdown headings and horizontal rules.
+		if strings.HasPrefix(line, "#") || line == "---" || line == "***" || line == "___" {
+			continue
+		}
+		// A line that is just a bolded label adds no information.
+		if strings.HasPrefix(line, "**") && strings.HasSuffix(line, "**") &&
+			!strings.Contains(strings.Trim(line, "* "), " ") {
+			continue
+		}
+		line = strings.TrimPrefix(line, ">")
+		line = strings.TrimLeft(line, "-*+• ")
+		line = strings.ReplaceAll(line, "**", "")
+		line = strings.ReplaceAll(line, "__", "")
+		line = strings.TrimSpace(strings.Trim(line, "*_ "))
+		// Short leading labels such as "Summary:" are structural noise.
+		if line == "" || (strings.HasSuffix(line, ":") && len(strings.Fields(line)) <= 3) {
+			continue
+		}
+		kept = append(kept, line)
+		if len(kept) == 3 {
+			break
+		}
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+
+	out := strings.Join(strings.Fields(strings.Join(kept, " ")), " ")
+	const maxLen = 320
+	if r := []rune(out); len(r) > maxLen {
+		out = strings.TrimSpace(string(r[:maxLen-1])) + "…"
+	}
+	return out
 }
 
 // buildRequiredEmailDraftPrompt asks the model for the draft block that every
@@ -296,12 +459,12 @@ func buildRequiredEmailDraftPrompt(task *Task) string {
 	if isInboundEmailTask(task) {
 		sender := emailSender(task)
 		return fmt.Sprintf(
-			"Write a reply to this email task.\n\nTitle: %s\n\n%s\n\nReturn exactly:\n<!-- task-agent-email\nto: %s\nsubject: Re: %s\n---\nreply body\n-->",
-			task.Title, task.Description, sender, task.Title,
+			"Write a reply to this email task. Keep it short (under 100 words): plain text, no headings or bullet lists.\n\nTitle: %s\n\n%s\n\nReturn exactly:\n<!-- task-agent-email\nto: %s\nsubject: %s\n---\nreply body\n-->",
+			task.Title, task.Description, sender, replySubject(task.Title),
 		)
 	}
 	return fmt.Sprintf(
-		"Compose the email the user asked for in this task. Choose the recipient and a fitting subject from the request; do not assume this is a reply and do not prefix the subject with \"Re:\" unless the user explicitly asks for one.\n\nTitle: %s\n\n%s\n\nReturn exactly:\n<!-- task-agent-email\nto: recipient@example.com\nsubject: A clear subject\n---\nemail body\n-->",
+		"Compose the short email the user asked for in this task. Choose the recipient and a fitting subject from the request; do not assume this is a reply and do not prefix the subject with \"Re:\" unless the user explicitly asks for one. Keep the body under 100 words: plain text, no headings or bullet lists.\n\nTitle: %s\n\n%s\n\nReturn exactly:\n<!-- task-agent-email\nto: recipient@example.com\nsubject: A clear subject\n---\nemail body\n-->",
 		task.Title, task.Description,
 	)
 }
@@ -311,7 +474,7 @@ func buildRequiredEmailDraftPrompt(task *Task) string {
 func generateRequiredEmailDraft(cfg *Config, task *Task) (*EmailDraft, error) {
 	sender := emailSender(task)
 	inbound := isInboundEmailTask(task)
-	system := "You write email messages. Return only a task-agent-email block, no prose and no code fence."
+	system := "You write concise plain-text email messages. Keep the body under 100 words with no headings or bullet lists. Return only a task-agent-email block, no prose and no code fence."
 	raw, err := callLLMText(cfg, system, []llmMessage{{Role: "user", Content: buildRequiredEmailDraftPrompt(task)}})
 	if err != nil {
 		return nil, err
@@ -325,7 +488,7 @@ func generateRequiredEmailDraft(cfg *Config, task *Task) (*EmailDraft, error) {
 	}
 	if draft.Subject == "" {
 		if inbound {
-			draft.Subject = "Re: " + task.Title
+			draft.Subject = replySubject(task.Title)
 		} else {
 			draft.Subject = task.Title
 		}

@@ -141,13 +141,12 @@ func gmailMessageBody(msg gmailMessage) string {
 	return msg.Snippet
 }
 
-func gmailHeader(msg gmailMessage, name string) string {
+func gmailHeaders(msg gmailMessage) map[string]string {
+	headers := make(map[string]string, len(msg.Payload.Headers))
 	for _, h := range msg.Payload.Headers {
-		if strings.EqualFold(h.Name, name) {
-			return h.Value
-		}
+		headers[strings.ToLower(h.Name)] = h.Value
 	}
-	return ""
+	return headers
 }
 
 func pollGmailInbox(cfg *Config, store *Store) error {
@@ -182,21 +181,16 @@ func pollGmailInbox(cfg *Config, store *Store) error {
 			continue
 		}
 
-		from := gmailHeader(msg, "from")
-		if isNoReplyAddress(from) {
-			daemonLog("gmail poll: skipping no-reply from %s", from)
-			seen[m.ID] = true
-			changed = true
-			continue
-		}
-		if gmailHeader(msg, "list-unsubscribe") != "" {
-			daemonLog("gmail poll: skipping bulk/marketing from %s", from)
+		headers := gmailHeaders(msg)
+		from := headers["from"]
+		if automated, reason := isAutomatedEmail(from, headers); automated {
+			daemonLog("gmail poll: skipping automated email from %s (%s)", from, reason)
 			seen[m.ID] = true
 			changed = true
 			continue
 		}
 
-		subject := gmailHeader(msg, "subject")
+		subject := headers["subject"]
 		if subject == "" {
 			subject = "(no subject)"
 		}
@@ -205,8 +199,8 @@ func pollGmailInbox(cfg *Config, store *Store) error {
 
 		store.addEmailTask(subject, description, &EmailMeta{
 			From:       from,
-			MessageID:  gmailHeader(msg, "message-id"),
-			References: gmailHeader(msg, "references"),
+			MessageID:  headers["message-id"],
+			References: headers["references"],
 			ThreadID:   msg.ThreadID,
 		})
 		daemonLog("gmail poll: created task %q from %s", subject, from)

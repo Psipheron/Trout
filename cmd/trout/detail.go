@@ -40,24 +40,26 @@ type detailModel struct {
 }
 
 func newDetailModel(store *Store, task *Task, w, h int) detailModel {
-	vp := viewport.New(w-4, h-10)
-	vp.SetContent(renderThread(task, w-4))
+	width, height := screenWidth(w), screenHeight(h)
+	vp := viewport.New(width-4, 8)
+	vp.SetContent(renderThread(task, width-4))
 
 	ta := textarea.New()
 	ta.Placeholder = "Write a comment..."
 	ta.CharLimit = 2000
-	ta.SetWidth(w - 4)
+	ta.SetWidth(width - 4)
 	ta.SetHeight(4)
 	ta.ShowLineNumbers = false
 
-	return detailModel{
+	m := detailModel{
 		store:  store,
 		task:   task,
 		vp:     vp,
 		reply:  ta,
-		width:  w,
-		height: h,
+		width:  width,
+		height: height,
 	}
+	return m.layoutViewport()
 }
 
 func (m detailModel) Init() tea.Cmd { return storeTick(m.task.Processing) }
@@ -66,9 +68,7 @@ func (m detailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		m.vp.Width = msg.Width - 4
-		m.vp.Height = msg.Height - 10
-		m.reply.SetWidth(msg.Width - 4)
+		m.reply.SetWidth(screenWidth(msg.Width) - 4)
 		m = m.refreshViewport()
 
 	case storeTickMsg:
@@ -282,8 +282,33 @@ func (m detailModel) keyEditDraft(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+// layoutViewport sizes the scroll area against the shared chrome plus the
+// task header, so the footer never covers the last line of the thread.
+func (m detailModel) layoutViewport() detailModel {
+	m.vp.Width = screenWidth(m.width) - 4
+	if m.view == svFile {
+		m.vp.Height = max(3, screenHeight(m.height)-5)
+		return m
+	}
+	composing := m.view == svReply || m.view == svEditDraft
+	reserved := lipgloss.Height(m.taskHeader()) + 1 // header + divider
+	if composing {
+		reserved += 6 // reply box and its spacing
+	}
+	if m.statusMsg != "" {
+		reserved++
+	}
+	m.vp.Height = max(3, screenHeight(m.height)-3-reserved-1)
+	return m
+}
+
 func (m detailModel) refreshViewport() detailModel {
-	m.vp.SetContent(renderThread(m.task, m.width-4))
+	m = m.layoutViewport()
+	if m.view == svFile {
+		m.vp.SetContent(m.renderFile(m.viewFile))
+		return m
+	}
+	m.vp.SetContent(renderThread(m.task, m.vp.Width))
 	return m
 }
 
@@ -387,104 +412,173 @@ func (m detailModel) View() string {
 }
 
 func (m detailModel) viewThread() string {
-	files := m.allFiles()
-	fileHint := ""
-	if len(files) > 0 {
-		fileHint = "  •  f files(" + fmt.Sprintf("%d", len(files)) + ")"
+	width, height := screenWidth(m.width), screenHeight(m.height)
+	m = m.layoutViewport()
+
+	body := m.taskHeader() + "\n" + m.divider() + "\n" + m.vp.View()
+	if m.statusMsg != "" {
+		body += "\n" + styleSuccess.Render("✓ "+m.statusMsg)
 	}
-	emailHint := ""
+	return renderScreen(width, height, "Task", m.topBarRight(), paddedBody(body), m.threadHints())
+}
+
+func (m detailModel) threadHints() []keyHint {
+	hints := []keyHint{
+		{key: "r", label: "reply"},
+		{key: "j/k", label: "scroll"},
+	}
+	if n := len(m.allFiles()); n > 0 {
+		hints = append(hints, keyHint{key: "f", label: fmt.Sprintf("files (%d)", n)})
+	}
 	if m.store.pendingDraft(m.task.ID) != nil {
-		emailHint = "  •  " + lipgloss.NewStyle().Foreground(colorUnread).Bold(true).Render("y send  n edit")
+		hints = append(hints,
+			keyHint{key: "y", label: "send", hot: true},
+			keyHint{key: "n", label: "edit", hot: true},
+		)
 	}
 	if m.store.pendingChanges(m.task.ID) != nil {
-		emailHint += "  •  " + lipgloss.NewStyle().Foreground(colorUnread).Bold(true).Render("a approve  x reject")
+		hints = append(hints,
+			keyHint{key: "a", label: "approve", hot: true},
+			keyHint{key: "x", label: "reject", hot: true},
+		)
 	}
-	help := styleHelp.Render("r reply  •  j/k scroll"+fileHint) + emailHint + styleHelp.Render("  •  esc back")
-
-	var extra string
-	if m.statusMsg != "" {
-		extra = "\n" + lipgloss.NewStyle().Foreground(colorDone).Render(m.statusMsg)
-	}
-	return lipgloss.NewStyle().Padding(1, 2).Render(
-		m.taskHeader() + "\n" + m.divider() + "\n" + m.vp.View() + "\n" + help + extra,
-	)
+	return append(hints, keyHint{key: "esc", label: "back"})
 }
 
 func (m detailModel) viewWithReply() string {
-	help := styleHelp.Render("ctrl+s send  •  esc cancel")
-	return lipgloss.NewStyle().Padding(1, 2).Render(
-		m.taskHeader() + "\n" + m.divider() + "\n" + m.vp.View() +
-			"\n" + m.reply.View() + "\n" + help,
-	)
+	width, height := screenWidth(m.width), screenHeight(m.height)
+	m = m.layoutViewport()
+
+	body := m.taskHeader() + "\n" + m.divider() + "\n" + m.vp.View() +
+		"\n\n" + m.reply.View()
+	return renderScreen(width, height, "Reply", m.topBarRight(), paddedBody(body), []keyHint{
+		{key: "ctrl+s", label: "send", hot: true},
+		{key: "esc", label: "cancel"},
+	})
 }
 
 func (m detailModel) viewEditDraft() string {
+	width, height := screenWidth(m.width), screenHeight(m.height)
 	draft := m.store.pendingDraft(m.task.ID)
-	header := ""
+	envelope := ""
 	if draft != nil {
-		header = styleMuted.Render("To: ") + draft.To +
-			"  " + styleMuted.Render("Subject: ") + draft.Subject + "\n"
+		envelope = styleMuted.Render("To: ") + draft.To +
+			"    " + styleMuted.Render("Subject: ") + draft.Subject
 	}
-	help := styleHelp.Render("ctrl+s send  •  esc cancel")
-	return lipgloss.NewStyle().Padding(1, 2).Render(
-		m.taskHeader() + "\n" + m.divider() + "\n" +
-			header + m.reply.View() + "\n" + help,
-	)
+
+	body := m.taskHeader() + "\n" + m.divider() + "\n" + envelope +
+		"\n\n" + m.reply.View()
+	return renderScreen(width, height, "Edit draft", m.topBarRight(), paddedBody(body), []keyHint{
+		{key: "ctrl+s", label: "send", hot: true},
+		{key: "esc", label: "cancel"},
+	})
 }
 
 func (m detailModel) viewFilePicker() string {
+	width, height := screenWidth(m.width), screenHeight(m.height)
 	files := m.allFiles()
-	var rows []string
-	for i, f := range files {
-		line := "  " + styleMuted.Render("↗") + " " + f
-		if i == m.fileCursor {
-			line = lipgloss.NewStyle().
-				Background(colorSelected).Foreground(colorText).
-				Padding(0, 1).
-				Render("↗ " + f)
-		}
-		rows = append(rows, line)
+
+	maxRows := max(1, height-5) // chrome + heading + blank line
+	start := 0
+	if m.fileCursor >= maxRows {
+		start = m.fileCursor - maxRows + 1
 	}
-	help := styleHelp.Render("enter open  •  j/k navigate  •  esc back")
-	content := styleTitle.Render("Files") + "\n\n" +
-		strings.Join(rows, "\n") + "\n\n" + help
-	return lipgloss.NewStyle().Padding(1, 2).Render(content)
+	if start > len(files)-maxRows {
+		start = len(files) - maxRows
+	}
+	if start < 0 {
+		start = 0
+	}
+	end := min(start+maxRows, len(files))
+
+	var rows []string
+	for i := start; i < end; i++ {
+		name := truncate(files[i], width-12)
+		if i == m.fileCursor {
+			rows = append(rows, styleSelected.Render(padVisible("  ↗ "+name, width-4)))
+		} else {
+			rows = append(rows, "  "+styleMuted.Render("↗")+" "+name)
+		}
+	}
+	if len(rows) == 0 {
+		rows = append(rows, "  "+styleMuted.Render("No files linked to this task yet."))
+	}
+
+	heading := styleTitle.Render("Files") + "  " +
+		styleMuted.Render(fmt.Sprintf("%d linked", len(files)))
+	body := heading + "\n\n" + strings.Join(rows, "\n")
+	return renderScreen(width, height, "Files", m.topBarRight(), paddedBody(body), []keyHint{
+		{key: "enter", label: "open"},
+		{key: "j/k", label: "navigate"},
+		{key: "esc", label: "back"},
+	})
 }
 
 func (m detailModel) viewFileContent() string {
-	header := styleTitle.Render(m.viewFile)
-	help := styleHelp.Render("j/k scroll  •  esc file list  •  b thread")
-	return lipgloss.NewStyle().Padding(1, 2).Render(
-		header + "\n" + m.divider() + "\n" + m.vp.View() + "\n" + help,
-	)
+	width, height := screenWidth(m.width), screenHeight(m.height)
+	m = m.layoutViewport()
+
+	header := styleH1.Render(truncate(m.viewFile, width-12))
+	body := header + "\n" + m.divider() + "\n" + m.vp.View()
+	return renderScreen(width, height, "File", m.topBarRight(), paddedBody(body), []keyHint{
+		{key: "j/k", label: "scroll"},
+		{key: "esc", label: "file list"},
+		{key: "b", label: "thread"},
+	})
 }
 
 func (m detailModel) taskHeader() string {
-	h := styleTitle.Render(m.task.Title) + "\n" +
-		statusStyle(m.task.Status).Render(statusLabel(m.task.Status)) +
-		styleMuted.Render("  •  "+m.task.CreatedAt.Format("Jan 2, 2006"))
-	if m.task.Processing {
-		h += "  " + styleActivity.Render(spinnerChar(m.spinnerFrame)+" "+m.task.CurrentActivity)
+	w := screenWidth(m.width) - 4
+
+	titleW := w - 18
+	if titleW < 12 {
+		titleW = 12
 	}
-	if len(m.task.Tags) > 0 {
-		var chips []string
-		for _, tag := range m.task.Tags {
-			chips = append(chips, styleTag.Render(tag))
-		}
-		h += "  " + strings.Join(chips, " ")
+	status := statusStyle(m.task.Status).
+		Render(statusGlyph(m.task.Status) + " " + statusLabel(m.task.Status))
+	h := styleH1.Render(truncate(m.task.Title, titleW)) + "  " + status
+
+	meta := []string{m.task.CreatedAt.Format("Jan 2, 2006")}
+	if cat := effectiveCategory(m.task); cat != "" {
+		meta = append(meta, categoryLabel(cat))
+	}
+	if n := len(m.task.Comments); n > 0 {
+		meta = append(meta, fmt.Sprintf("%d %s", n, plural(n, "comment", "comments")))
+	}
+	for _, tag := range m.task.Tags {
+		meta = append(meta, "#"+tag)
+	}
+	h += "\n" + styleMuted.Render(strings.Join(meta, "  ·  "))
+
+	if m.task.Processing {
+		h += "\n" + styleActivity.Render(spinnerChar(m.spinnerFrame)+" "+m.task.CurrentActivity)
 	}
 	if m.task.Description != "" {
-		h += "\n" + lipgloss.NewStyle().Foreground(colorSubtext).Render(m.task.Description)
+		h += "\n" + lipgloss.NewStyle().
+			Foreground(colorSubtext).
+			Width(w).
+			Render(m.task.Description)
 	}
 	return h
 }
 
+func (m detailModel) topBarRight() string {
+	parts := []string{categoryLabel(effectiveCategory(m.task))}
+	if n := len(m.task.Comments); n > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s", n, plural(n, "comment", "comments")))
+	}
+	if m.task.Processing {
+		parts = append(parts, "processing")
+	}
+	return strings.Join(parts, "  ·  ")
+}
+
 func (m detailModel) divider() string {
-	n := m.width - 4
+	n := screenWidth(m.width) - 4
 	if n < 0 {
 		n = 0
 	}
-	return styleMuted.Render(strings.Repeat("─", n))
+	return styleBorderRule.Render(strings.Repeat("─", n))
 }
 
 // ── thread rendering ──────────────────────────────────────────────────────────

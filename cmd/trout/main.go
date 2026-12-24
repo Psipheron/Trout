@@ -67,7 +67,14 @@ func main() {
 		store = &Store{}
 	}
 
-	p := tea.NewProgram(newListModel(store), tea.WithAltScreen())
+	startTab := tabOther
+	autoVoice := false
+	if len(os.Args) > 1 && (os.Args[1] == "--voice" || os.Args[1] == "--conductor") {
+		startTab = tabConductor
+		autoVoice = true
+	}
+
+	p := tea.NewProgram(newListModelAt(store, startTab, autoVoice), tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
 		os.Exit(1)
 	}

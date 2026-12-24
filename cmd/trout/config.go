@@ -52,6 +52,14 @@ type Config struct {
 	// Outbound notifications, fired when the agent posts a new comment.
 	NotifyWebhookURL    string `json:"notify_webhook_url"`
 	NotifyWebhookFormat string `json:"notify_webhook_format"` // "slack" | "discord" | "generic"
+
+	// Voice conductor. The Swift trout-voice helper owns FluidAudio ASR/TTS;
+	// Trout talks to it over a Unix socket. Empty paths mean auto-detect.
+	VoiceEnabled bool   `json:"voice_enabled"`
+	VoiceBackend string `json:"voice_backend"` // "pocket" | "kokoro"
+	VoiceBinary  string `json:"voice_binary"`
+	VoiceSocket  string `json:"voice_socket"`
+	VoiceName    string `json:"voice_name"`
 }
 
 func defaultConfig() *Config {
@@ -66,6 +74,8 @@ func defaultConfig() *Config {
 		EmailProvider:       "smtp",
 		SMTPPort:            587,
 		NotifyWebhookFormat: "generic",
+		VoiceBackend:        "kokoro",
+		VoiceName:           "am_puck",
 	}
 }
 
@@ -81,7 +91,23 @@ func loadConfig() (*Config, error) {
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return nil, err
 	}
+	// Migrate configs written before the backend became selectable. Existing
+	// users who never chose a voice get the Kokoro default Trout now ships;
+	// explicitly chosen PocketTTS voices are left alone.
+	if cfg.VoiceBackend == "" {
+		cfg.VoiceBackend = "kokoro"
+	}
+	if cfg.VoiceName == "" || (cfg.VoiceBackend == "kokoro" && cfg.VoiceName == "alba") {
+		cfg.VoiceName = defaultVoiceName(cfg.VoiceBackend)
+	}
 	return cfg, nil
+}
+
+func defaultVoiceName(backend string) string {
+	if backend == "kokoro" {
+		return "am_puck"
+	}
+	return "alba"
 }
 
 func saveConfig(cfg *Config) error {
