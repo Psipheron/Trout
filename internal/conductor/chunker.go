@@ -71,6 +71,11 @@ func nextSpeechBoundary(s string, minWords int, final bool) int {
 		if (r == '.' || r == ':') && i > 0 && i+1 < len(runes) && unicode.IsDigit(runes[i-1]) && unicode.IsDigit(runes[i+1]) {
 			continue
 		}
+		// Periods in titles and initials ("Mr. McDonald", "John F. Kennedy")
+		// are not sentence ends, so the voice must not take a full pause there.
+		if r == '.' && abbreviationEndsWithPeriod(runes, i) {
+			continue
+		}
 		next := i + 1
 		if next < len(runes) && runes[next] != ' ' && runes[next] != '\n' && runes[next] != '"' && runes[next] != '\'' {
 			continue
@@ -94,6 +99,7 @@ func nextSpeechBoundary(s string, minWords int, final bool) int {
 
 // SpeechChunks turns a complete reply into clauses suitable for the TTS queue.
 func SpeechChunks(text string, minWords int) []string {
+	text = ExpandAbbreviations(text)
 	text = VerbalizeTimes(text)
 	chunker := NewChunker(minWords)
 	chunks := chunker.Write(text)
@@ -132,6 +138,7 @@ func Speakable(markdown string) string {
 		"**", "", "__", "", "*", "", "_", "", ">", "",
 		"#", "", "|", " ", "`", "",
 	).Replace(text)
+	text = ExpandAbbreviations(text)
 	text = VerbalizeTimes(text)
 	text = repeatedSpace.ReplaceAllString(text, " ")
 	return strings.TrimSpace(text)
