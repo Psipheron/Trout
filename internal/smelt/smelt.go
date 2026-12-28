@@ -95,9 +95,13 @@ const screenTerm = "screen-256color"
 // StartScreen launches smelt inside a detached screen session. smelt gets a
 // real PTY, so attaching later shows the live TUI and allows steering. The
 // control server lets the conductor cancel, re-prompt, and tail the session.
-func StartScreen(screenBin, smeltBin, name, project, promptPath string) (string, error) {
+func StartScreen(screenBin, smeltBin, name, project, promptPath, model string) (string, error) {
 	_ = exec.Command(screenBin, "-S", name, "-X", "quit").Run()
-	cmd, cleanup := newScreenCommand(screenBin, name, project, smeltBin, "-C", project, "--control", "--prompt-file", promptPath)
+	args := []string{"-C", project, "--control", "--prompt-file", promptPath}
+	if model = strings.TrimSpace(model); model != "" {
+		args = append(args, "-m", model)
+	}
+	cmd, cleanup := newScreenCommand(screenBin, name, project, smeltBin, args...)
 	defer cleanup()
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err

@@ -36,6 +36,7 @@ type detailModel struct {
 	width        int
 	height       int
 	spinnerFrame int
+	tabName      string
 	returnTo     listModel
 }
 
@@ -58,6 +59,13 @@ func newDetailModel(store *Store, task *Task, w, h int) detailModel {
 		reply:  ta,
 		width:  width,
 		height: height,
+	}
+	if task.TabID != "" {
+		if cfg, err := loadConfig(); err == nil && cfg != nil {
+			if tab, ok := cfg.tabByID(task.TabID); ok {
+				m.tabName = tab.Name
+			}
+		}
 	}
 	return m.layoutViewport()
 }
@@ -82,7 +90,8 @@ func (m detailModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.view == svThread {
 			m = m.refreshViewport()
 		}
-		return m, storeTick(m.task.Processing)
+		m.returnTo.store = m.store
+		return m, tea.Batch(storeTick(m.task.Processing), m.returnTo.speakFinishNoticesCmd())
 
 	case tea.KeyMsg:
 		switch m.view {
@@ -535,10 +544,14 @@ func (m detailModel) taskHeader() string {
 		titleW = 12
 	}
 	status := statusStyle(m.task.Status).
+		Padding(0, 1).
 		Render(statusGlyph(m.task.Status) + " " + statusLabel(m.task.Status))
 	h := styleH1.Render(truncate(m.task.Title, titleW)) + "  " + status
 
 	meta := []string{m.task.CreatedAt.Format("Jan 2, 2006")}
+	if m.tabName != "" {
+		meta = append(meta, m.tabName)
+	}
 	if cat := effectiveCategory(m.task); cat != "" {
 		meta = append(meta, categoryLabel(cat))
 	}
@@ -550,6 +563,13 @@ func (m detailModel) taskHeader() string {
 	}
 	h += "\n" + styleMuted.Render(strings.Join(meta, "  ·  "))
 
+	// The classifier resolves the project directory and web page for coding
+	// tasks. Surface both as clickable links instead of leaving them hidden in
+	// tasks.json.
+	if links := m.projectLinks(w); links != "" {
+		h += "\n" + links
+	}
+
 	if m.task.Processing {
 		h += "\n" + styleActivity.Render(spinnerChar(m.spinnerFrame)+" "+m.task.CurrentActivity)
 	}
@@ -560,6 +580,32 @@ func (m detailModel) taskHeader() string {
 			Render(m.task.Description)
 	}
 	return h
+}
+
+// projectLinks renders the classifier's project directory and URL as
+// clickable OSC 8 links, one per line. It returns "" when it found neither.
+func (m detailModel) projectLinks(w int) string {
+	var lines []string
+	if project := strings.TrimSpace(m.task.ProjectPath); project != "" {
+		lines = append(lines, linkLine("project", project, fileURI(project), w))
+	}
+	if projectURL := strings.TrimSpace(m.task.ProjectURL); projectURL != "" {
+		lines = append(lines, linkLine("link", projectURL, projectURL, w))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// linkLine renders one "label: ↗ text" row, truncating the visible text but
+// keeping the full target in the hyperlink.
+func linkLine(label, text, uri string, w int) string {
+	prefix := label + ": "
+	avail := max(4, w-lipgloss.Width(prefix))
+	display := "↗ " + text
+	if lipgloss.Width(display) > avail {
+		display = "↗ " + truncate(text, max(1, avail-2))
+	}
+	return styleMuted.Render(prefix) +
+		lipgloss.NewStyle().Foreground(colorPrimary).Render(hyperlink(uri, display))
 }
 
 func (m detailModel) topBarRight() string {
@@ -610,7 +656,13 @@ func renderComment(c Comment, width int) string {
 
 	// render markdown for agent comments
 	body := c.Body
+	var linkLabels map[string]string
 	if isAgent {
+		// Glamour wraps at breakpoints inside long URLs (periods, hyphens),
+		// which would make a Zoom-style link only partially clickable. Swap
+		// long URLs for short labels while rendering and expand them back to
+		// OSC 8 links below.
+		body, linkLabels = shortenLongURLs(body, max(16, (width-6)/2))
 		r, err := glamour.NewTermRenderer(
 			glamour.WithStandardStyle("dark"),
 			glamour.WithWordWrap(width-6),
@@ -621,8 +673,15 @@ func renderComment(c Comment, width int) string {
 			}
 		}
 	} else {
+		body, linkLabels = shortenLongURLs(body, max(16, (width-4)/2))
 		body = lipgloss.NewStyle().Foreground(colorText).Width(width - 4).Render(body)
 	}
+	// Subagents report URLs (project links, docs, search results). Make them
+	// clickable without changing how the text reads in terminals that don't
+	// support hyperlinks. Short URLs are linkified in place; long ones were
+	// replaced by labels above and are expanded here.
+	body = linkifyHyperlinks(body)
+	body = expandLinkLabels(body, linkLabels)
 
 	// file links
 	var fileSection string
@@ -649,7 +708,8 @@ func renderComment(c Comment, width int) string {
 		BorderLeft(true).
 		BorderStyle(lipgloss.ThickBorder()).
 		BorderForeground(borderColor).
-		PaddingLeft(1).
+		Background(colorSurface).
+		Padding(0, 1).
 		Render(header + "\n" + body + fileSection + changesSection + emailSection)
 }
 

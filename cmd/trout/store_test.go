@@ -175,3 +175,75 @@ func TestAtomicWriteFileLeavesNoPartialFile(t *testing.T) {
 		t.Fatalf("expected exactly one file in dir (no leftover temp file), got %d: %v", len(entries), entries)
 	}
 }
+
+func TestNotifyOnFinishIsOneShot(t *testing.T) {
+	withTempStore(t)
+	s := &Store{}
+	task := s.addTask("Build the thing", "")
+	s.setNotifyOnFinish(task.ID, true)
+
+	fresh, err := loadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fresh.findTask(task.ID).NotifyOnFinish {
+		t.Fatal("notify_on_finish was not persisted")
+	}
+
+	notice := s.queueFinishNotice(task.ID, finishDone, doneFinishMessage(task.Title))
+	if notice == nil || notice.Kind != finishDone || notice.TaskID != task.ID {
+		t.Fatalf("unexpected notice: %+v", notice)
+	}
+	if got := s.queueFinishNotice(task.ID, finishFailed, "late failure"); got != nil {
+		t.Fatalf("second completion queued another notice: %+v", got)
+	}
+
+	taken := s.takeFinishNotices()
+	if len(taken) != 1 || taken[0].Message != "Done: Build the thing." {
+		t.Fatalf("taken notices = %+v", taken)
+	}
+	if again := s.takeFinishNotices(); again != nil {
+		t.Fatalf("notices were not cleared: %+v", again)
+	}
+	fresh, err = loadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.findTask(task.ID).NotifyOnFinish {
+		t.Fatal("one-shot flag stayed armed after the notice")
+	}
+	if len(fresh.Notices) != 0 {
+		t.Fatalf("notices were not cleared from disk: %+v", fresh.Notices)
+	}
+}
+
+func TestFinishNoticeMessages(t *testing.T) {
+	if got := doneFinishMessage("Build the thing"); got != "Done: Build the thing." {
+		t.Fatalf("done message = %q", got)
+	}
+	if got := failedFinishMessage("Build the thing", "tests failed"); got != "I couldn't finish Build the thing: tests failed" {
+		t.Fatalf("failed message = %q", got)
+	}
+	if got := approvalFinishMessage("Build the thing"); got != "Build the thing has changes waiting for approval." {
+		t.Fatalf("approval message = %q", got)
+	}
+}
+
+func TestQueueFinishNoticeBuildsFailureMessageOnce(t *testing.T) {
+	withTempStore(t)
+	s := &Store{}
+	task := s.addTask("Build the thing", "")
+	s.setNotifyOnFinish(task.ID, true)
+
+	queueTaskFinishNotice(s, task.ID, finishFailed, "tests failed")
+	fresh, err := loadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fresh.Notices) != 1 {
+		t.Fatalf("notices = %+v", fresh.Notices)
+	}
+	if got, want := fresh.Notices[0].Message, "I couldn't finish Build the thing: tests failed"; got != want {
+		t.Fatalf("message = %q, want %q", got, want)
+	}
+}

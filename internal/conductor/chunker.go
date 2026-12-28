@@ -101,6 +101,7 @@ func nextSpeechBoundary(s string, minWords int, final bool) int {
 func SpeechChunks(text string, minWords int) []string {
 	text = ExpandAbbreviations(text)
 	text = VerbalizeTimes(text)
+	text = SpellOutAcronyms(text)
 	chunker := NewChunker(minWords)
 	chunks := chunker.Write(text)
 	if tail := chunker.Flush(); tail != "" {
@@ -114,8 +115,8 @@ var inlineCode = regexp.MustCompile("`([^`]*)`")
 var repeatedSpace = regexp.MustCompile(`\s+`)
 
 // Speakable strips markdown and code blocks so the voice reads prose, not
-// formatting symbols, and verbalizes clock times for the TTS backend. Code
-// blocks are dropped entirely.
+// formatting symbols, verbalizes clock times, and spells out acronyms for the
+// TTS backend. Code blocks are dropped entirely.
 func Speakable(markdown string) string {
 	var b strings.Builder
 	inFence := false
@@ -140,6 +141,7 @@ func Speakable(markdown string) string {
 	).Replace(text)
 	text = ExpandAbbreviations(text)
 	text = VerbalizeTimes(text)
+	text = SpellOutAcronyms(text)
 	text = repeatedSpace.ReplaceAllString(text, " ")
 	return strings.TrimSpace(text)
 }

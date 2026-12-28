@@ -18,10 +18,18 @@ let package = Package(
         )
     ],
     targets: [
+        // Tiny Objective-C shim: AVAudioPlayerNode.play() can raise an
+        // NSException Swift cannot catch; @try/@catch keeps the daemon alive.
+        .target(
+            name: "CAVExceptionGuard",
+            path: "Sources/CAVExceptionGuard",
+            publicHeadersPath: "include"
+        ),
         .executableTarget(
             name: "TroutVoice",
             dependencies: [
-                .product(name: "FluidAudio", package: "FluidAudio")
+                .product(name: "FluidAudio", package: "FluidAudio"),
+                "CAVExceptionGuard"
             ],
             path: "Sources/TroutVoice"
         )

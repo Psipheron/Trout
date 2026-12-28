@@ -1,0 +1,495 @@
+# Trout for macOS — native Swift port
+
+A professional native AppKit port of the Trout Go TUI. It uses the same
+`~/.task-agent` data directory (`tasks.json`, `config.json`, `skills/`,
+`sandboxes/`, `oauth_token.json`), so it can be run alongside or in place of the
+original binary.
+
+## Design
+
+- **Light, quiet palette** — warm white surfaces, soft grey rules, and a single
+  blue-violet accent with restrained state colours (amber unread, green done,
+  accent in-progress).
+- **Plasma everywhere** — the three-layer noise-field waveform from
+  `trout-voice` is used throughout:
+  - **Bottom-of-screen plasma dock** — while dictating, transcribing, thinking
+    on a voice turn, or while TTS is speaking, the footer is replaced by a
+    full-width plasma ribbon that rises from the bottom edge of the window.
+    Levels come from the sidecar (`rms`, `low`, `mid`, `high`), with a
+    procedural fallback for older helpers.
+  - **Radial plasma** — every running agent shows a circular plasma orb instead
+    of a spinner: tiny in task rows, in the header running badge, and larger in
+    the task detail banner. It uses the same three-band field sampled in polar
+    coordinates.
+  - The smooth horizontal gradient is now a **particulate colour field**:
+    dense drifting stipple grains plus soft radial colour blooms inside each
+    ribbon/ring (with a quieter base fill underneath), so the colour reads as
+    granular and organic rather than a flat linear gradient. Particles rise
+    with the wave crests, twinkle, and brighten/spread with the live audio
+    bands.
+  - A subtle idle orb introduces the Conductor welcome card.
+- **Native chrome** — hidden titlebar with a draggable header, custom tab strip,
+  keyboard hint footer, sheets, toasts, file viewer with coloured diffs.
+
+## Features
+
+- Task tabs (Email, Coding, Calendar, Other, Conductor) with per-tab counts and
+  custom tabs with model overrides and tool restrictions.
+- Task list with unread markers, status cycling, tags, live filter, search, and
+  inline running activity.
+- Task detail thread with markdown-ish rendering, code blocks, reply composer,
+  file chips, sandbox change review (Approve / Reject with conflict checks),
+  email draft preview / send, and a live radial activity banner.
+- Native task agent runner: classification, lazy sandbox mirror, scoped tools
+  (`read_file`, `write_file`, `run_command`, `list_files`, `create_directory`,
+  `search_files`, `import_folder`, `web_search`, `fetch_page`, `list_skills`,
+  `run_skill`), file diffs, and approval-gated apply. Supports Claude,
+  Gemini, Groq, and local OpenAI-compatible servers.
+- Conductor tab: voice + text conversation, local `trout-voice` sidecar over
+  Unix socket (Parakeet ASR / Kokoro or PocketTTS), live partial transcript,
+  barge-in, and conductor tools (list/read/create tasks, set status, stop task,
+  send prompt, tail output, approve/reject changes, web search, and
+  `fetch_page` to crawl any URL the user gives).
+  - `fetch_page` fetches a URL directly over HTTPS and extracts readable text
+    (title, stripped scripts/styles, decoded entities, optional query
+    filtering), so it works without Flounder and is not confused by another
+    server occupying port 8000.
+  - `web_search` uses Flounder on `localhost:8000` when it actually answers
+    `/search/web` with 200, and otherwise falls back to DuckDuckGo Lite.
+  - Model escalation chain: Qwen 3.5 -> Glimmer 30B -> DeepSeek with the rigid
+    `trout.stage.v1` / `trout.handoff.v1` schema enforced on every transition.
+- Global hold-to-talk dictation hotkey owned by the app (Carbon
+  `RegisterEventHotKey`; default F8, configurable in Settings). The sidecar is
+  launched with `--hotkey off`, so its small floating pill is not shown in this
+  port — the in-app bottom plasma dock is the dictation animation.
+- Built-in background scheduler (`Agents auto-run` pill in the header) with the
+  same nightly / responsive / instant modes. No separate `--daemon` process is
+  required while the app is open.
+- Settings, Tab Manager, Skills browser, Add Task, Tags, and File Viewer sheets.
+- Optional Gmail send (reuses the existing OAuth token, refreshes as needed) and
+  SMTP send via `/usr/bin/curl`.
+
+## Build & run
+
+Requires macOS 14+ and a Swift toolchain (Swift 6.2+ recommended; builds with
+the Command Line Tools toolchain).
+
+```bash
+cd cmd/trout-swift
+swift build
+swift run Trout
+# or build a portable app bundle:
+./build-app.sh
+open dist/Trout.app
+```
+
+`build-app.sh` bundles `Trout.app` with the app icon, `Info.plist`, and — when
+built — the `trout-voice` helper and its resource bundle. The app also looks
+for `trout-voice` at `TROUT_VOICE_BIN`, next to its executable, in
+`voice/.build/release/` up the directory tree, or on `PATH`.
+
+### Command-line flags
+
+| Flag | Meaning |
+|------|---------|
+| `--voice`, `--conductor` | Open directly on the Conductor tab and connect voice |
+| `--run-task <id>` | Run the native task agent for one task and exit |
+| `--approve-task <id>` | Apply a task's pending sandbox changes and exit |
+| `--reject-task <id>` | Reject pending sandbox changes and exit |
+| `--ask <text>` | Run one conductor turn and print the reply + actions |
+| `--voice-check` | Connect/launch the voice helper and print events until `ready` |
+| `--apply-worktree <id>` | Commit the task's worktree branch and merge it into the base branch |
+| `--discard-worktree <id>` | Remove the task's worktree and branch |
+| `--snapshot <dir>` | Render every screen and sheet to PNGs (dev/QA helper) |
+
+### Voice helper
+
+The updated helper in `voice/` adds three small protocol extensions used by the
+app:
+
+- `dictate_start` / `dictate_end` commands (drive the sidecar's push-to-talk
+  state machine without its own overlay),
+- `low` / `mid` / `high` fields on `level` events for both microphone and TTS
+  output,
+- `caps: ["bands", "dictate"]` on `ready` events.
+
+Rebuild it once:
+
+```bash
+cd voice
+swift build -c release
+```
+
+If an older helper is already warm on the socket, restart it from the app
+(`r` on the Conductor tab or Settings → Restart voice helper). The app still
+falls back to the legacy `listen` command if `dictate_start` is unknown.
+
+## Keyboard shortcuts
+
+**Task list**
+
+| Key | Action |
+|-----|--------|
+| `1`–`9` | Switch tab |
+| `tab` / `shift+tab` | Next / previous tab |
+| `j` / `k` or ↑ / ↓ | Move selection |
+| `enter` | Open selected task (click twice or double-click also opens) |
+| `n` | New task (also ⌘N) |
+| `s` | Cycle status todo → in progress → done |
+| `/` | Focus filter |
+| `t` | Edit tags |
+| `d` / delete | Delete task |
+| `R` | Reload tasks |
+| `T` | Manage tabs |
+| `K` | Browse skills |
+| `c` | Settings (also ⌘,) |
+| `q` | Quit |
+
+**Task detail:** `r` reply · `f` files · `a` approve changes · `x` reject
+changes · `⌘↩` send reply · `esc` back.
+
+**Conductor:** `i` focus text input · `v` toggle microphone · hold `F8`
+(configurable) to dictate, release to send · `s` stop speaking · `r` restart
+voice helper · `tab` next tab · `c` settings · `q` quit.
+
+## Data compatibility
+
+The app reads and writes the same JSON as the Go build:
+
+- `~/.task-agent/tasks.json` (locked with `flock`, atomic writes)
+- `~/.task-agent/config.json` (0600, same keys and tab normalisation)
+- `~/.task-agent/oauth_token.json` (Gmail send / refresh)
+- `~/.task-agent/skills/*.qmd`
+- `~/.task-agent/sandboxes/<task-id>/<run-id>/` (lazy mirror + diffs)
+
+Set `TROUT_DATA_DIR` to point at a different data directory (useful for tests
+and snapshots).
+
+## Model escalation chain (Qwen 3.5 → Glimmer 30B → DeepSeek)
+
+The conductor is a three-tier chain with a **rigid JSON contract between every
+model**:
+
+1. **Conductor — Qwen 3.5 (`Qwen3.5-9B-4bit`)** via Inferrax at
+   `http://127.0.0.1:8082/v1` (`api_key: inferrax`; configured in Settings →
+   Conductor / primary model). It has the Trout tools and handles normal
+   requests. Served with `--effort low --kv-cache int8 --max-model-len 131k`.
+2. **Glimmer 30B (`Muse-Glimmer-1.5-30B-MLX-4bit`)** via Inferrax at
+   `http://127.0.0.1:8081/v1`. Triggered when Qwen 3.5 errors, returns
+   invalid schema (after one repair attempt), or explicitly returns
+   `status: "escalate"` with a structured handoff. Also gets a DFlash2
+   speculative-decoding assistant model (`--effort medium`).
+3. **DeepSeek (`deepseek-v4.1-flash`)** via Ollama Cloud's OpenAI-compatible
+   endpoint `https://ollama.com/v1` (`OLLAMA_API_KEY` / `DEEPSEEK_API_KEY`).
+   Final fallback when Glimmer is still stuck, errors, or escalates. DeepSeek
+   must answer (escalation not allowed at the final tier).
+
+### Rigid schema (`trout.stage.v1` / `trout.handoff.v1`)
+
+Every conductor stage uses JSON mode (`response_format: json_object`) and its
+output is validated locally before use:
+
+```json
+{
+  "schema": "trout.stage.v1",
+  "stage": "qwen3.5 | glimmer | deepseek",
+  "status": "answer | escalate",
+  "answer": "string",
+  "reason": "string",
+  "handoff": null
+}
+```
+
+When escalating, `handoff` must be an exact `trout.handoff.v1` object with
+`from`, `to`, `problem`, `blocker`, `attempted[]`, `context`, `question`,
+`constraints[]`, and `expected_format: "trout.stage.v1"`. Extra/missing keys,
+wrong stage names, wrong target stage, or prose outside the JSON are rejected.
+A single schema-repair call is attempted; if it still fails, the router
+escalates automatically using a synthesized handoff that includes the failure,
+prior tool actions, and context. The UI shows escalation notes (`Model chain:
+…`) and labels each reply with `via qwen3.5`, `via glimmer 30B`, or
+`via deepseek`.
+
+Configure the chain in **Settings → Model escalation chain** (config keys:
+`escalation_enabled`, `escalation_model`, `escalation_url`,
+`escalation_api_key`, `deepseek_enabled`, `deepseek_model`, `deepseek_url`,
+`deepseek_api_key`). The home config has been populated with the working setup
+above; `--ask` prints `[stage]` and `[chain]` lines for inspection.
+
+### Muse Glimmer download
+
+Downloaded with aria2c (see `scripts/download-muse-glimmer.py`) into
+`~/.omlx/models/`:
+
+- `Muse-Glimmer-1.5-30B-MLX-4bit` — `mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit`
+  (~19.5 GB, 4-bit MLX SafeTensors)
+- `Muse-Glimmer-1.5-30B-assistant-MLX-4bit` —
+  `exa-quants/Muse-Glimmer-1.5-30B-assistant-MLX-4bit` (~1.7 GB DFlash2 draft)
+
+The original `meta-models/Muse-Glimmer-1.5-30B` BF16 repo is ~60 GB and is not
+practical on a 48 GB Mac; the 4-bit MLX checkpoint is the right fit.
+
+### Inferrax viability
+
+Assessed and tested on this machine (Apple M5 Pro, 16-core GPU, 48 GiB unified
+memory, macOS 27.3.1, Metal 4/4.1, Rust 1.101):
+
+- `cargo build --release --locked` succeeded from the repo in ~18 s; the
+  resulting `inferrax 0.1.1` binary was installed at `~/.local/bin/inferrax`.
+- It natively implements both architectures we need (`qwen3_5*` and
+  `muse_glimmer*`), OpenAI + Anthropic APIs, and DFlash2 speculative decoding.
+- `inferrax serve` mounted `Muse-Glimmer-1.5-30B-MLX-4bit` + its DFlash2
+  assistant with `--kv-cache int8 --max-model-len 131k` at ~15–17.5 GiB
+  footprint (DFlash2 active), and answered strict-JSON chat completions
+  successfully (~4 s at low reasoning effort, ~7 s at medium for a short math
+  question). The banner reports `[METAL 4.1]`.
+- Running it alongside oMLX (Qwen 3.5-9B ~5.6 GB) stays within ~23 GB of RAM,
+  well inside this machine's 48 GB / ~37 GB GPU working-set budget.
+- Caveats: Inferrax is young (v0.1.1, ~90 commits; benchmarks published on M5
+  Max) and its HTTP server has no built-in auth — keep it bound to
+  `127.0.0.1`. It is inference-only (no model training).
+
+### Serving both models with Inferrax
+
+Inferrax serves one Qwen 3.5 and one Glimmer 30B. Conductor priority uses
+reserved batch slots on the single Qwen server rather than a second model copy:
+
+| Port | Model | Extra flags | Footprint |
+| --- | --- | --- | --- |
+| `127.0.0.1:8082` | `Qwen3.5-9B-4bit` (conductor + general) | `--effort off` `--cc 4` `--prefix-cache-entries 2` | ~4.3–7 GiB |
+| `127.0.0.1:8081` | `Muse-Glimmer-1.5-30B-MLX-4bit` (coding/escalation) | `--kv-cache int8` `--draft …assistant` `--effort medium` `--cc 1` | ~17–22 GiB |
+
+Both use `--plain --max-model-len 32k --prefix-cache-disk-size 0` and expose
+OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) endpoints without
+auth (any non-empty key, e.g. `inferrax`, is accepted by clients).
+
+- **Reserved conductor slots (local Inferrax patch):** normal clients are
+  serialized to a single active request (`acquire_normal_slot`), leaving 3 of
+  Qwen's 4 batch slots available to requests carrying
+  `X-Inferrax-Priority: high`. Trout's `LLMClient` sends that header for local
+  provider requests (conductor + classifier), so the conductor is never queued
+  behind OpenCode/interactive/Smelt traffic. Qwen also keeps 2 warm RAM prefix
+  slots; the conductor's repeated ~2.4k system/tools prefix is reused
+  (ttft ~0.2s on cache hit, ~2s cold under light load).
+- Qwen defaults to **FP16 KV** so the NAX flash-prefill fast path is active
+  (15k-token prefill ~16s vs ~61s with INT8). Set `QWEN_KV_CACHE=int8` to opt
+  into quantized KV when memory matters more than cold-prefill speed.
+- Qwen defaults to `--effort off` (non-thinking): OpenCode fires background
+  title/task requests without `reasoning_effort`, and thinking there burned
+  2048 tokens (~45s) and blocked queues. Trout's conductor explicitly sends
+  `reasoning_effort=low` so its strict JSON/tool schema still works.
+- SSD disk KV cache is disabled by default: its snapshot exports/restores
+  grew Qwen's footprint to ~15 GiB and added several GiB to Cached Files.
+  Override with `INFERRAX_PREFIX_CACHE_DISK_SIZE=4g` to enable it.
+
+**Memory safety.** Inferrax reserves a full `max-model-len` KV cache per active
+request; its default of `--cc 8` with `131k` context multiplied into ~59 GiB
+peak (OOM) when OpenCode sent concurrent/long prompts. The script therefore
+pins `32k` context, `--cc 1` for Glimmer and one Qwen server at `--cc 4`
+where normal clients are serialized to 1 active request (3 batch slots reserved
+for priority requests). In
+addition a local patch to the Inferrax source (saved at `scripts/patches/inferrax-local.patch`,
+applied to `~/.local/bin/inferrax`; original binary kept as
+`inferrax.orig-0.1.1`) does three things:
+
+- Makes Qwen3.5 actually store KV in packed **INT8** when `--kv-cache int8` is
+  requested (0.1.1 mapped it to FP16 for Qwen3.5). Caveat: INT8 disables the
+  NAX FP16 flash-prefill path, so cold prefill is ~3–5x slower; the script
+  therefore defaults Qwen to FP16 and keeps INT8 as an opt-in.
+- Caps Inferrax's private Metal buffer pool at 2 GiB / 32 buffers instead of
+  160 exact-size buffers, preventing multi-request memory accumulation.
+- Maps model shards shared/read-only and calls `msync(MS_INVALIDATE)` when the
+  engine goes idle, dropping clean mmap pages from macOS's "Cached Files".
+  Weights already packed into Metal shared buffers stay resident, so this does
+  not slow inference or reduce model availability; mmap-backed tensors fault
+  back from disk on demand. Cached Files drops from ~16–17 GiB (all model
+  shards) to ~1.5 GiB while both Qwen and Glimmer remain loaded.
+
+Verified: with disk KV cache off, a 15k-token FP16-KV prompt peaks at ~7 GiB
+and Qwen settles back to ~4.8–5 GiB after requests (vs 20+ GiB before). With
+both Qwen + Glimmer loaded and idle, Cached Files settles around ~1.5–2 GiB
+and the machine has ~15–18 GiB unused RAM.
+
+Manage both with:
+
+```bash
+cd cmd/trout-swift
+./scripts/inferrax.sh start            # default target is all: qwen + glimmer
+./scripts/inferrax.sh start qwen       # :8082 Qwen3.5 (conductor + general)
+./scripts/inferrax.sh start glimmer    # :8081 ~17-22 GiB; OpenCode coding + escalation
+./scripts/inferrax.sh status all       # model, port, memory, DFlash2, requests, cc
+./scripts/inferrax.sh logs qwen        # logs in ~/.task-agent/inferrax-<name>.log
+./scripts/inferrax.sh stop glimmer     # frees ~17-22 GiB
+./scripts/inferrax.sh stop all
+```
+
+PID files live at `~/.task-agent/inferrax-{qwen,glimmer}.pid`;
+`scripts/serve-glimmer.sh` is a backwards-compatible wrapper for the glimmer
+target; `start conductor`/`stop conductor` are aliases for `qwen`.
+`scripts/inferrax-env.sh` points generic OpenAI/Anthropic clients at Qwen
+`:8082` (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, …). Note: Activity Monitor's
+large "Cached Files" number is mostly the memory-mapped model safetensors; it
+is reclaimable file cache, not an app leak.
+
+If you also run an interactive OpenCode TUI while Trout runs coding tasks,
+both share Glimmer's single batch slot (`--cc 1`); close the interactive TUI
+if a Trout coding task needs the full 30B slot.
+
+To rebuild the patched binary from upstream:
+
+```bash
+git clone https://github.com/erfanzar/inferrax /tmp/inferrax-check
+cd /tmp/inferrax-check
+git apply /path/to/cmd/trout-swift/scripts/patches/inferrax-local.patch
+cargo build --release --locked
+install target/release/inferrax ~/.local/bin/inferrax
+```
+
+Other local servers (left running if present): oMLX at `127.0.0.1:8000`
+(legacy fallback, also used by Flounder web search), devstral at `:8080`,
+Ollama at `:11434`.
+
+### Harness wiring
+
+All installed harnesses are configured to recognize and use Inferrax:
+
+- **Trout** (Swift app + Go TUI share `~/.task-agent/config.json`):
+  `provider: local`, `model: Qwen3.5-9B-4bit` (conductor / voice replies),
+  `local_url: http://127.0.0.1:8082/v1` (priority-reserved conductor), `api_key: inferrax`;
+  escalation → Glimmer `http://127.0.0.1:8081/v1` → DeepSeek;
+  `opencode_model: inferrax-glimmer/Muse-Glimmer-1.5-30B-MLX-4bit` so coding
+  tasks run on the 30B Glimmer.
+  `Trout --ask "…"` prints `[stage] qwen3.5` when routing through Inferrax.
+- **Smelt** (`~/.config/smelt/init.lua`): providers `inferrax`
+  (`http://127.0.0.1:8082/v1` Qwen, `Qwen3.5-9B-4bit`) and
+  `inferrax-glimmer` (`http://127.0.0.1:8081/v1`,
+  `Muse-Glimmer-1.5-30B-MLX-4bit`), defaults to `inferrax/Qwen3.5-9B-4bit`.
+- **OpenCode** (`~/.config/opencode/opencode.json`, 0600): default coding model
+  `inferrax-glimmer/Muse-Glimmer-1.5-30B-MLX-4bit`, with
+  `small_model: inferrax/Qwen3.5-9B-4bit` for fast titles/small background
+  tasks; providers `inferrax` (Qwen `:8082`) and `inferrax-glimmer`
+  (Glimmer `:8081`) using `@ai-sdk/openai-compatible` with context 32768 /
+  output 4096 (matching the capped server). Verify with
+  `opencode models | grep inferrax`.
+- Not installed on this machine: claude, codex, hermes, xerxes.
+
+## Integrations
+
+### OpenCode coding agent (replaces smelt)
+
+Coding tasks are delegated to the locally installed [`opencode`](https://opencode.ai)
+CLI instead of smelt:
+
+```bash
+opencode run --format json --auto --session ses_trout_<taskid> \
+  --title "<task title>" [--model <opencode_model>] "<prompt>"
+```
+
+- The command runs in the task's project directory. The session id is stable
+  per task (`ses_trout_<taskid>`), so replies and conductor instructions
+  continue the same OpenCode session.
+- Its JSON event stream (`text`, `tool_use`, `error`, `step_*`) is translated
+  into a native, opencode-inspired timeline in the task detail view:
+  - accent user-prompt bubbles,
+  - rendered assistant markdown/code,
+  - colour-coded expandable tool cards (`read`, `write`, `edit`, `bash`/`shell`,
+    `grep`, `glob`, `webfetch`, `todo`, …) with input, output, status and diffs,
+  - shell tool cards expand into a dark rounded mini-terminal showing the
+    command and output,
+  - a live "OpenCode is working" row with the radial plasma orb and current
+    activity while a turn is running.
+- The timeline is persisted at `~/.task-agent/opencode/<task>.json` so it
+  survives app restarts. A concise agent comment is still written to
+  `tasks.json` for unread badges, notifications, and Go-build compatibility.
+- Configure the binary and optional model override under
+  **Settings → Coding agent · OpenCode** (`opencode_binary`, `opencode_model`
+  in `config.json`). Binary lookup checks that field, `TROUT_OPENCODE_BIN`,
+  Homebrew/local paths, and `PATH`.
+- If `opencode` is not installed, Trout falls back to its built-in Swift
+  sandbox agent for coding tasks.
+
+### Integrated terminal
+
+- Click the terminal icon in the header (or **Terminal** in a coding task's
+  detail header) to open the in-app terminal overlay in the current workspace
+  or project directory.
+- It is a real PTY (`/bin/zsh -f`, 256-colour + truecolor `xterm-256color`)
+  rendered in a dark, rounded card with a subtle header, traffic-light dots,
+  path/title bar, focus ring, block cursor, ANSI colour palette, alternate
+  screen and common cursor/addressing sequences. Scrollback is preserved.
+- Type normally; Enter/Backspace/Tab/Esc/arrows/Home/End/PageUp/PageDown,
+  Ctrl-C/Ctrl-D/Ctrl-L/etc. and ⌘C / ⌘V / ⌘K work; the terminal resizes the PTY
+  when the window changes. Close with the header button or ⌘`.
+
+### Sandboxed git worktree + MXC
+
+With **Settings → Coding agent → Worktree sandbox** enabled (the default), each
+coding task gets an isolated git worktree:
+
+- On first run, Trout creates a worktree under
+  `~/.task-agent/worktrees/<task-id>` on branch `trout/<task-id>`, based on the
+  repo's current `HEAD` / branch. Follow-up turns reuse the same worktree.
+- When `mxc-exec-mac` is available (from `mxc_binary` in `config.json`,
+  `TROUT_MXC_BIN`, `~/.local/bin`, `/opt/homebrew/bin`, or `PATH`), OpenCode is
+  launched through MXC with a seatbelt profile that allows writes only to:
+  - the task worktree,
+  - the repo's `.git` directory (worktree metadata / git commands inside the
+    worktree),
+  - a per-task cache/tmp directory under `~/.task-agent/worktree-cache/`,
+  - OpenCode's own state/config/cache directories.
+  Sensitive paths (`~/.ssh`, `~/.aws`, keychains, etc.) are denied, and
+  outbound network is allowed for model calls. `allowLocalNetwork` is enabled
+  because `opencode --standalone` runs its private API on loopback inside the
+  sandbox.
+- If MXC is missing, OpenCode still runs inside the isolated worktree.
+- The task detail header shows a **Sandboxed git worktree** bar with:
+  - **Review** — opens the changed files and unified diffs in the file viewer,
+  - **Apply** — stages and commits on the worktree branch, then merges into the
+    original branch (requires the repo to be clean and on the base branch;
+    conflicts abort safely and leave the worktree intact),
+  - **Discard** — removes the worktree and branch.
+- **Terminal** in the task header and OpenCode session card opens the shell in
+  the worktree directory.
+- Non-git projects, or tasks with worktrees disabled, fall back to running
+  OpenCode directly in the project directory as before.
+- CLI helpers: `--apply-worktree <task-id>` and `--discard-worktree <task-id>`.
+
+### Voice sidecar note
+
+`trout-voice` is launched with `--hotkey off` and the app owns the global
+hold-to-talk shortcut. A warm helper from an older build is automatically
+restarted once (it now advertises `caps: ["bands", "dictate", "prewarm"]`) so
+it stops drawing the floating pill and the bottom plasma dock is used
+exclusively.
+
+Two sync fixes:
+
+- **No more 8–10 s sentence stalls.** The helper now initializes Kokoro with
+  `prewarm: .all`, loading every decoder bucket and the flexible base Albert up
+  front instead of lazily on the first longer sentence. First-launch warm-up
+  takes longer once (the status line says “loading Kokoro TTS + warming voices
+  (one-time)…”); after that, sentences play back-to-back with only natural
+  pauses. The app also sends a whole reply as one utterance rather than
+  splitting it into 24-word chunks.
+- **The bottom plasma now matches the sound and your voice.** The bug was in
+  the band renderer: on 60 fps ticks where no new ~20 Hz meter event had
+  arrived, it fell back to a synthetic random speech envelope, and dropped real
+  levels to zero between frames. The renderer now holds and smooths the latest
+  real `rms/low/mid/high` frame from the microphone or TTS output meter only;
+  silence decays to the gentle idle breath. No synthetic envelope is used.
+
+## Differences from the Go TUI
+
+- Coding tasks run through OpenCode (or the built-in Swift sandbox agent when
+  OpenCode is unavailable) rather than being delegated to `smelt` inside
+  `screen`; there is no terminal attach step.
+- Calendar tools are listed for scope compatibility but return a clear
+  "not available in this Swift build" error (Gmail/Calendar OAuth sign-in and
+  polling are not re-implemented; the existing OAuth token file is reused for
+  Gmail send).
+- Email drafts can be reviewed, copied, sent (Gmail OAuth or SMTP), or edited
+  in storage; inbound Gmail polling is not built into the Swift app.
+- Conductor tool surface omits calendar/email-send tools; tasks, prompts,
+  approvals, output tailing, and web search are available.
+- Voice is controlled in-app: the sidecar overlay pill is disabled and the
+  bottom plasma dock is used instead.

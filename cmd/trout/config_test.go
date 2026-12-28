@@ -46,6 +46,46 @@ func TestLoadConfigKeepsExplicitPocketVoice(t *testing.T) {
 	}
 }
 
+func TestDictationHotkeyDefaultsAndRoundTrips(t *testing.T) {
+	path := withTempConfig(t)
+	if err := os.WriteFile(path, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.VoiceHotkey != defaultDictationHotkey {
+		t.Fatalf("default hotkey = %q, want %q", cfg.VoiceHotkey, defaultDictationHotkey)
+	}
+	if cfg.VoiceHotkey != "f8" {
+		t.Fatalf("unexpected default dictation key %q", cfg.VoiceHotkey)
+	}
+
+	if err := os.WriteFile(path, []byte(`{"voice_hotkey":"off"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.VoiceHotkey != "off" {
+		t.Fatalf("explicit hotkey = %q, want off", cfg.VoiceHotkey)
+	}
+}
+
+func TestEffectiveHotkeyFallsBackToDefault(t *testing.T) {
+	if got := effectiveHotkey(nil); got != defaultDictationHotkey {
+		t.Fatalf("nil cfg = %q, want %q", got, defaultDictationHotkey)
+	}
+	if got := effectiveHotkey(&Config{}); got != defaultDictationHotkey {
+		t.Fatalf("empty cfg = %q, want %q", got, defaultDictationHotkey)
+	}
+	if got := effectiveHotkey(&Config{VoiceHotkey: "  cmd+shift+d  "}); got != "cmd+shift+d" {
+		t.Fatalf("configured = %q, want cmd+shift+d", got)
+	}
+}
+
 func TestCycleVoiceBackendResetsVoice(t *testing.T) {
 	if got := cycleVoiceBackend("kokoro", true); got != "pocket" {
 		t.Fatalf("forward = %q, want pocket", got)

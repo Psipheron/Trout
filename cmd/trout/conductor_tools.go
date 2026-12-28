@@ -56,12 +56,15 @@ func (t *conductorTools) schemas() []toolSchema {
 		},
 		{
 			Name:        "create_task",
-			Description: "Create a new Trout task. For coding work set category to coding and project_path when known. Otherwise the daemon will classify it.",
+			Description: "Create a new Trout task. For coding work set category to coding and project_path and/or project_url when known. Otherwise the daemon will classify it. Set tab to a custom tab name or id to place it there. Set notify_on_finish when the user asks to be told, out loud, that the work is done.",
 			Properties: map[string]any{
-				"title":        map[string]any{"type": "string", "description": "Short task title."},
-				"description":  map[string]any{"type": "string", "description": "What should be done."},
-				"category":     map[string]any{"type": "string", "description": "Optional: email, coding, calendar, other. Omit to let the classifier decide."},
-				"project_path": map[string]any{"type": "string", "description": "Optional absolute project directory for coding tasks."},
+				"title":            map[string]any{"type": "string", "description": "Short task title."},
+				"description":      map[string]any{"type": "string", "description": "What should be done."},
+				"category":         map[string]any{"type": "string", "description": "Optional: email, coding, calendar, other. Omit to let the classifier decide."},
+				"tab":              map[string]any{"type": "string", "description": "Optional tab id or name, for example a custom Rust tab."},
+				"project_path":     map[string]any{"type": "string", "description": "Optional absolute project directory for coding tasks."},
+				"project_url":      map[string]any{"type": "string", "description": "Optional web URL for the project, for example its GitHub page."},
+				"notify_on_finish": map[string]any{"type": "boolean", "description": "Speak a short notice when this task finishes, fails, or has changes waiting for approval. Defaults to false so routine work stays silent."},
 			},
 			Required: []string{"title"},
 		},
@@ -88,10 +91,11 @@ func (t *conductorTools) schemas() []toolSchema {
 			Name:        "send_task_prompt",
 			Description: "Send a new instruction to an existing task's agent. Coding tasks get the smelt turn cancelled and the prompt queued in the same saved session; other tasks get a user reply and are queued for the daemon. Only do this when the user asks to change or continue the task.",
 			Properties: map[string]any{
-				"id":        map[string]any{"type": "string", "description": "Task id from list_tasks."},
-				"query":     map[string]any{"type": "string", "description": "Title search when the id is unknown."},
-				"prompt":    map[string]any{"type": "string", "description": "The new instruction for the agent."},
-				"interrupt": map[string]any{"type": "boolean", "description": "Cancel the current coding turn before sending, default true."},
+				"id":               map[string]any{"type": "string", "description": "Task id from list_tasks."},
+				"query":            map[string]any{"type": "string", "description": "Title search when the id is unknown."},
+				"prompt":           map[string]any{"type": "string", "description": "The new instruction for the agent."},
+				"interrupt":        map[string]any{"type": "boolean", "description": "Cancel the current coding turn before sending, default true."},
+				"notify_on_finish": map[string]any{"type": "boolean", "description": "Speak a short notice when this follow-up finishes, fails, or has changes waiting for approval. Defaults to false."},
 			},
 			Required: []string{"prompt"},
 		},
@@ -280,18 +284,62 @@ func (t *conductorTools) createTask(input map[string]any) (string, error) {
 	}
 	description := strings.TrimSpace(strInput(input, "description"))
 	category := parseCategory(strInput(input, "category"))
+	tabName := strings.TrimSpace(strInput(input, "tab"))
 	project := strings.TrimSpace(strInput(input, "project_path"))
+	projectURL := strings.TrimSpace(strInput(input, "project_url"))
+	notifyOnFinish, _ := input["notify_on_finish"].(bool)
 
-	var task *Task
-	if category == "" {
-		task = t.store.addTask(title, description)
-	} else {
-		task = t.store.addTaskWithCategory(title, description, category, nil)
-		if category == CategoryCoding && project != "" {
-			task = t.store.setCategory(task.ID, category, project)
+	var selectedTab *TabConfig
+	if tabName != "" && t.cfg != nil {
+		for i := range t.cfg.Tabs {
+			candidate := &t.cfg.Tabs[i]
+			if candidate.ID == tabName || strings.EqualFold(candidate.Name, tabName) {
+				selectedTab = candidate
+				break
+			}
+		}
+	}
+
+	resolvedCategory := category
+	tabID := ""
+	if selectedTab != nil {
+		if selectedTab.Builtin {
+			// Built-in Email/Coding/Calendar have fixed scopes; the Other tab
+			// still lets an explicit category through to classification.
+			if selectedTab.Category != "" && selectedTab.Category != CategoryOther {
+				resolvedCategory = selectedTab.Category
+			}
+		} else if selectedTab.Category != "" && selectedTab.Category != CategoryPending {
+			resolvedCategory = selectedTab.Category
+		}
+		if !selectedTab.Builtin {
+			tabID = selectedTab.ID
+		}
+	}
+	if resolvedCategory == "" {
+		resolvedCategory = CategoryPending
+	}
+
+	task := t.store.addTaskInTab(title, description, resolvedCategory, nil, notifyOnFinish, tabID)
+	if resolvedCategory == CategoryCoding {
+		// A URL in project_path is a link, not a directory; keep a real
+		// directory as the path and store the web page separately.
+		link := normalizeProjectURL(projectURL)
+		if link == "" {
+			link = normalizeProjectURL(project)
+		}
+		path := project
+		if normalizeProjectURL(project) != "" {
+			path = ""
+		}
+		if path != "" || link != "" {
+			task = t.store.setCategory(task.ID, resolvedCategory, path, link)
 		}
 	}
 	t.actions = append(t.actions, fmt.Sprintf("created task %q (%s)", title, task.ID))
+	if notifyOnFinish {
+		t.actions[len(t.actions)-1] += ", notify on finish"
+	}
 	return fmt.Sprintf("Created task %s: %s (category %s).", task.ID, title, effectiveCategory(task)), nil
 }
 
@@ -309,6 +357,10 @@ func (t *conductorTools) setTaskStatus(input map[string]any) (string, error) {
 	updated := t.store.setStatus(task.ID, status)
 	if updated == nil {
 		return "", fmt.Errorf("task %s no longer exists", task.ID)
+	}
+	if status == StatusDone {
+		// The user closed the task themselves; do not announce it later.
+		t.store.setNotifyOnFinish(task.ID, false)
 	}
 	t.actions = append(t.actions, fmt.Sprintf("marked %q %s", updated.Title, statusLabel(status)))
 	return fmt.Sprintf("Task %s is now %s.", updated.ID, statusLabel(status)), nil
@@ -358,6 +410,7 @@ func (t *conductorTools) stopTask(input map[string]any) (string, error) {
 	}
 
 	t.store.setStatus(task.ID, StatusTodo)
+	t.store.setNotifyOnFinish(task.ID, false)
 	if stoppedAgent {
 		t.store.addComment(task.ID, "agent", "*Conductor stopped the running agent. The task is back in todo.*", nil, nil)
 		t.actions = append(t.actions, "stopped the agent for "+task.Title)
@@ -387,11 +440,16 @@ func (t *conductorTools) sendTaskPrompt(input map[string]any) (string, error) {
 	if value, ok := input["interrupt"].(bool); ok {
 		interrupt = value
 	}
+	notifyOnFinish, _ := input["notify_on_finish"].(bool)
 
 	if isCodingTask(task) {
 		sessionID, err := t.ensureLiveCodingSession(task)
 		if err != nil {
 			return "", err
+		}
+		baseline := 0
+		if notifyOnFinish {
+			baseline = lastFinishedTurn(sessionID)
 		}
 		if interrupt {
 			if _, err := smelt.CancelSessionTurn(sessionID); err != nil {
@@ -403,6 +461,14 @@ func (t *conductorTools) sendTaskPrompt(input map[string]any) (string, error) {
 		}
 		t.store.setStatus(task.ID, StatusInProgress)
 		t.store.addComment(task.ID, "agent", fmt.Sprintf("*Conductor sent a new instruction to the coding agent:*\n\n%s", prompt), nil, nil)
+		if notifyOnFinish {
+			t.store.setNotifyOnFinish(task.ID, true)
+			screen := strings.TrimSpace(task.SmeltScreen)
+			if screen == "" {
+				screen = smelt.ScreenName(task.ID)
+			}
+			go watchCodingTask(task.ID, sessionID, screen, baseline)
+		}
 		t.actions = append(t.actions, "sent an instruction to the coding agent for "+task.Title)
 		return fmt.Sprintf("Sent the instruction to the coding agent for %q.", task.Title), nil
 	}
@@ -411,6 +477,10 @@ func (t *conductorTools) sendTaskPrompt(input map[string]any) (string, error) {
 		return "", fmt.Errorf("task %s is mid-run; stop it first, then send the new instruction", task.ID)
 	}
 	t.store.setStatus(task.ID, StatusTodo)
+	if notifyOnFinish {
+		// Arm before the user reply makes the task claimable by the daemon.
+		t.store.setNotifyOnFinish(task.ID, true)
+	}
 	t.store.addComment(task.ID, "user", prompt, nil, nil)
 	t.actions = append(t.actions, "queued an instruction for "+task.Title)
 	return fmt.Sprintf("Queued the instruction for %q.", task.Title), nil

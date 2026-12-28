@@ -19,15 +19,17 @@ Classify the task into exactly one category:
 For a coding task:
 - Put an absolute directory path in "project_path" only when the task explicitly gives one.
 - Otherwise put the project or folder name in "project_name" (for example "qwen-metal-rs"). trout will search the user's home directory for it.
-For every other category, leave both fields empty.
+- If the task names a web page for the project (for example its GitHub repository), put that URL in "project_url".
+For every other category, leave all three fields empty.
 
 Reply with JSON only, no prose and no code fence:
-{"category":"email|coding|calendar|other","project_path":"","project_name":""}`
+{"category":"email|coding|calendar|other","project_path":"","project_name":"","project_url":""}`
 
 type taskClassification struct {
 	Category    string `json:"category"`
 	ProjectPath string `json:"project_path"`
 	ProjectName string `json:"project_name"`
+	ProjectURL  string `json:"project_url"`
 }
 
 // classifiedTask is a validated classifier result.
@@ -35,10 +37,11 @@ type classifiedTask struct {
 	Category Category
 	Path     string
 	Name     string
+	URL      string
 }
 
 // classifyTask asks the configured model to route a newly created task.
-func classifyTask(cfg *Config, task *Task) (Category, string, error) {
+func classifyTask(cfg *Config, task *Task) (classifiedTask, error) {
 	desc := task.Description
 	if len(desc) > 6000 {
 		desc = desc[:6000] + "\n...(truncated)"
@@ -46,14 +49,16 @@ func classifyTask(cfg *Config, task *Task) (Category, string, error) {
 	user := fmt.Sprintf("Title: %s\n\nDescription:\n%s", task.Title, desc)
 	raw, err := callLLMText(cfg, classifySystemPrompt, []llmMessage{{Role: "user", Content: user}})
 	if err != nil {
-		return CategoryOther, "", err
+		return classifiedTask{Category: CategoryOther}, err
 	}
 
 	result, err := parseClassification(raw)
 	if err != nil {
-		return CategoryOther, "", err
+		return classifiedTask{Category: CategoryOther}, err
 	}
-	return result.Category, resolveClassifiedProject(result), nil
+	result.Path = resolveClassifiedProject(result)
+	result.URL = normalizeProjectURL(result.URL)
+	return result, nil
 }
 
 // parseClassification extracts the classifier's JSON object.
@@ -77,11 +82,30 @@ func parseClassification(raw string) (classifiedTask, error) {
 	case "calendar":
 		category = CategoryCalendar
 	}
+	projectURL := ""
+	if category == CategoryCoding {
+		projectURL = classifyProjectURL(result)
+	}
 	return classifiedTask{
 		Category: category,
 		Path:     strings.TrimSpace(result.ProjectPath),
 		Name:     strings.TrimSpace(result.ProjectName),
+		URL:      projectURL,
 	}, nil
+}
+
+// classifyProjectURL prefers an explicit project_url, then falls back to a URL
+// the model put in the path/name fields (for example a GitHub repository).
+func classifyProjectURL(result taskClassification) string {
+	for _, candidate := range []string{result.ProjectURL, result.ProjectPath, result.ProjectName} {
+		if link := normalizeProjectURL(candidate); link != "" {
+			return link
+		}
+		if link := firstLink(candidate); link != "" {
+			return link
+		}
+	}
+	return ""
 }
 
 func resolveClassifiedProject(result classifiedTask) string {

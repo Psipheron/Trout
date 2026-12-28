@@ -92,6 +92,35 @@ func calendarPost(token, path string, body []byte, out interface{}) error {
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
+type calendarEntryPoint struct {
+	URI            string `json:"uri"`
+	EntryPointType string `json:"entryPointType"`
+}
+
+type calendarConferenceData struct {
+	EntryPoints []calendarEntryPoint `json:"entryPoints"`
+}
+
+// calendarEvent is the subset of a Google Calendar event the agent reads out
+// and links to. ConferenceData/HangoutLink carry the join URL that otherwise
+// only exists in the event's conferencing metadata.
+type calendarEvent struct {
+	ID          string `json:"id"`
+	Summary     string `json:"summary"`
+	Description string `json:"description"`
+	Location    string `json:"location"`
+	HangoutLink string `json:"hangoutLink"`
+	Start       struct {
+		DateTime string `json:"dateTime"`
+		Date     string `json:"date"`
+	} `json:"start"`
+	End struct {
+		DateTime string `json:"dateTime"`
+		Date     string `json:"date"`
+	} `json:"end"`
+	ConferenceData calendarConferenceData `json:"conferenceData"`
+}
+
 func (e *Executor) listCalendarEvents(days int) (string, error) {
 	if e.cfg == nil {
 		return "", fmt.Errorf("no config available")
@@ -106,20 +135,7 @@ func (e *Executor) listCalendarEvents(days int) (string, error) {
 	timeMax := now.AddDate(0, 0, days).Format(time.RFC3339)
 
 	var result struct {
-		Items []struct {
-			ID          string `json:"id"`
-			Summary     string `json:"summary"`
-			Description string `json:"description"`
-			Location    string `json:"location"`
-			Start       struct {
-				DateTime string `json:"dateTime"`
-				Date     string `json:"date"`
-			} `json:"start"`
-			End struct {
-				DateTime string `json:"dateTime"`
-				Date     string `json:"date"`
-			} `json:"end"`
-		} `json:"items"`
+		Items []calendarEvent `json:"items"`
 	}
 
 	path := fmt.Sprintf("calendars/primary/events?timeMin=%s&timeMax=%s&maxResults=20&orderBy=startTime&singleEvents=true",
@@ -157,14 +173,56 @@ func (e *Executor) listCalendarEvents(days int) (string, error) {
 		}
 		if ev.Description != "" {
 			desc := strings.ReplaceAll(strings.TrimSpace(ev.Description), "\n", " ")
+			// Calendar descriptions are truncated for the prompt, but a join URL
+			// past the cutoff still needs to reach the model and the user.
+			links := webLinks(desc)
 			if len(desc) > 100 {
 				desc = desc[:100] + "…"
 			}
 			fmt.Fprintf(&sb, "\n  %s", desc)
+			for _, link := range links {
+				if !strings.Contains(desc, link) {
+					fmt.Fprintf(&sb, "\n  Link: %s", link)
+				}
+			}
+		}
+		if join := calendarJoinLink(ev); join != "" {
+			fmt.Fprintf(&sb, "\n  Join: %s", join)
 		}
 		sb.WriteString("\n")
 	}
 	return strings.TrimSpace(sb.String()), nil
+}
+
+// webLinks returns the http(s)/www links in s without trailing punctuation.
+func webLinks(s string) []string {
+	matches := urlPattern.FindAllString(s, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	links := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if text, _ := splitURLSuffix(m); text != "" {
+			links = append(links, text)
+		}
+	}
+	return links
+}
+
+// calendarJoinLink returns the event's video-call URL when Google exposes one.
+func calendarJoinLink(ev calendarEvent) string {
+	if link := normalizeProjectURL(ev.HangoutLink); link != "" {
+		return link
+	}
+	for _, ep := range ev.ConferenceData.EntryPoints {
+		if ep.EntryPointType != "" && ep.EntryPointType != "video" {
+			continue
+		}
+		if link := normalizeProjectURL(ep.URI); link != "" {
+			return link
+		}
+	}
+	return ""
 }
 
 func (e *Executor) createCalendarEvent(title, start, end, description, location, attendees string) (string, error) {

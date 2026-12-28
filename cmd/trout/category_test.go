@@ -32,6 +32,46 @@ func TestParseClassification(t *testing.T) {
 	}
 }
 
+func TestParseClassificationProjectURL(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "explicit project_url",
+			raw:  `{"category":"coding","project_url":"https://github.com/Psipheron/Trout"}`,
+			want: "https://github.com/Psipheron/Trout",
+		},
+		{
+			name: "url in project_path",
+			raw:  `{"category":"coding","project_path":"https://github.com/Psipheron/Trout"}`,
+			want: "https://github.com/Psipheron/Trout",
+		},
+		{
+			name: "www gets https",
+			raw:  `{"category":"coding","project_url":"www.example.com/repo"}`,
+			want: "https://www.example.com/repo",
+		},
+		{
+			name: "non-web url is dropped",
+			raw:  `{"category":"coding","project_url":"javascript:alert(1)"}`,
+			want: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseClassification(tt.raw)
+			if err != nil {
+				t.Fatalf("parse %q: %v", tt.raw, err)
+			}
+			if got.URL != tt.want {
+				t.Fatalf("URL = %q, want %q", got.URL, tt.want)
+			}
+		})
+	}
+}
+
 func TestTaskTabs(t *testing.T) {
 	store := &Store{Tasks: []*Task{
 		{ID: "e", Category: CategoryEmail},

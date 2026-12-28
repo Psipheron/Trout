@@ -20,6 +20,8 @@ const (
 	EventLevel   = "level"
 	EventSpoken  = "spoken"
 	EventError   = "error"
+	EventDictate = "dictate" // global-hotkey dictation started/stopped
+	EventHotkey  = "hotkey"  // registered shortcut (or why it is unavailable)
 )
 
 // Command types sent to the Swift sidecar.

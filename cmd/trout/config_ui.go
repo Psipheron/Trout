@@ -43,6 +43,7 @@ const (
 	cfgVoiceName
 	cfgVoiceBinary
 	cfgVoiceSocket
+	cfgVoiceHotkey
 	// daemon button
 	cfgDaemonBtn
 	cfgFieldCount
@@ -64,6 +65,7 @@ type configModel struct {
 func newConfigModel(store *Store, cfg *Config, w, h int) configModel {
 	ti := textinput.New()
 	ti.CharLimit = 256
+	styleTextInput(&ti)
 	running, pid := isDaemonRunning()
 	return configModel{
 		store:         store,
@@ -330,6 +332,8 @@ func (m *configModel) textFieldValue() string {
 		return m.cfg.VoiceSocket
 	case cfgVoiceName:
 		return m.cfg.VoiceName
+	case cfgVoiceHotkey:
+		return m.cfg.VoiceHotkey
 	}
 	return ""
 }
@@ -370,6 +374,8 @@ func (m *configModel) applyEdit(val string) {
 		m.cfg.VoiceSocket = val
 	case cfgVoiceName:
 		m.cfg.VoiceName = val
+	case cfgVoiceHotkey:
+		m.cfg.VoiceHotkey = strings.TrimSpace(val)
 	}
 }
 
@@ -454,7 +460,7 @@ func (m configModel) buildRows() ([]string, map[cfgField]int) {
 		return lipgloss.NewStyle().Foreground(colorSubtext).Width(18).Render(s)
 	}
 	tog := func(val string) string {
-		return lipgloss.NewStyle().Foreground(colorPrimary).Bold(true).Render("[" + val + "]")
+		return styleMuted.Render("‹ ") + styleValuePill.Render(val) + styleMuted.Render(" ›")
 	}
 	tv := func(val string) string {
 		if val == "" {
@@ -486,9 +492,8 @@ func (m configModel) buildRows() ([]string, map[cfgField]int) {
 	}
 	section := func(title string) {
 		lines = append(lines, "")
-		lines = append(lines, "  "+styleMuted.Render(
-			"── "+title+" "+strings.Repeat("─", max(2, 30-len(title))),
-		))
+		lines = append(lines, "  "+styleSectionTitle.Render(strings.ToUpper(title)))
+		lines = append(lines, "  "+styleBorderRule.Render(strings.Repeat("─", max(2, 34-len(title)))))
 	}
 
 	// Core settings
@@ -533,7 +538,7 @@ func (m configModel) buildRows() ([]string, map[cfgField]int) {
 		if isOAuthAuthenticated() {
 			authStatus = lipgloss.NewStyle().Foreground(colorDone).Render("✓ authenticated")
 		}
-		btnLabel := lipgloss.NewStyle().Foreground(colorPrimary).Bold(true).Render("[Authenticate Gmail]")
+		btnLabel := styleButton.Render("Authenticate Gmail")
 		addRow(cfgGmailAuthBtn, m.renderRowRaw(cfgGmailAuthBtn, "Sign in", authStatus+"  "+btnLabel, lbl))
 	} else {
 		section("SMTP")
@@ -564,6 +569,7 @@ func (m configModel) buildRows() ([]string, map[cfgField]int) {
 	addRow(cfgVoiceName, m.renderRow(cfgVoiceName, "Voice name", tv(m.cfg.VoiceName), lbl))
 	addRow(cfgVoiceBinary, m.renderRow(cfgVoiceBinary, "Helper binary", auto(m.cfg.VoiceBinary), lbl))
 	addRow(cfgVoiceSocket, m.renderRow(cfgVoiceSocket, "Socket", auto(m.cfg.VoiceSocket), lbl))
+	addRow(cfgVoiceHotkey, m.renderRow(cfgVoiceHotkey, "Dictation key", tv(m.cfg.VoiceHotkey), lbl))
 
 	// Daemon button
 	add("")
@@ -584,7 +590,8 @@ func (m configModel) renderRowRaw(field cfgField, label, val string, lbl func(st
 	if m.cursor == field && !m.editing {
 		shown := styleTaskTitleSelected.Render(label)
 		gap := max(0, 18-lipgloss.Width(shown))
-		return styleSelectedBar.Render("▌") + " " + shown + strings.Repeat(" ", gap) + val
+		inner := " " + shown + strings.Repeat(" ", gap) + val
+		return styleSelectedBar.Render("▌") + styleSelectedRow.Render(inner)
 	}
 	return "  " + lbl(label) + val
 }
@@ -593,10 +600,10 @@ func (m configModel) daemonStatusRow() (status, btn string) {
 	if m.daemonRunning {
 		status = styleUnreadDot.Render("● ") +
 			lipgloss.NewStyle().Foreground(colorDone).Render(fmt.Sprintf("running (pid %d)", m.daemonPID))
-		btn = lipgloss.NewStyle().Foreground(lipgloss.Color("#EF4444")).Bold(true).Render("[Stop]")
+		btn = styleButtonDanger.Render("Stop")
 	} else {
 		status = styleMuted.Render("○ stopped")
-		btn = lipgloss.NewStyle().Foreground(colorDone).Bold(true).Render("[Start]")
+		btn = styleButton.Render("Start")
 	}
 	return
 }

@@ -19,7 +19,7 @@ const (
 	viewTags
 )
 
-type tabKind int
+type tabKind = int
 
 const (
 	tabEmail tabKind = iota
@@ -30,10 +30,13 @@ const (
 	tabCount
 )
 
+// tabLabels keeps the built-in tab names available to callers and tests that
+// predate configurable tabs. The live tab list is listModel.tabs.
 var tabLabels = []string{"Email", "Coding", "Calendar", "Other", "Conductor"}
 
 type listModel struct {
 	store          *Store
+	tabs           []TabConfig
 	cursor         int
 	tab            tabKind
 	view           listView
@@ -70,9 +73,22 @@ func newListModelAt(store *Store, tab tabKind, autoVoice bool) listModel {
 	tg := textinput.New()
 	tg.Placeholder = "tag-one, tag-two..."
 	tg.CharLimit = 200
+	styleTextInput(&ti)
+	styleTextInput(&td)
+	styleTextInput(&fi)
+	styleTextInput(&tg)
+
+	tabs := defaultTabs()
+	if cfg, err := loadConfig(); err == nil && cfg != nil && len(cfg.Tabs) > 0 {
+		tabs = cfg.Tabs
+	}
+	if int(tab) < 0 || int(tab) >= len(tabs) {
+		tab = tabOther
+	}
 
 	return listModel{
 		store:          store,
+		tabs:           tabs,
 		tab:            tab,
 		inputTitle:     ti,
 		inputDesc:      td,
@@ -84,7 +100,7 @@ func newListModelAt(store *Store, tab tabKind, autoVoice bool) listModel {
 }
 
 func (m listModel) Init() tea.Cmd {
-	if m.tab == tabConductor && m.conductor != nil {
+	if m.isConductorTab() && m.conductor != nil {
 		return tea.Batch(
 			storeTick(false),
 			m.conductor.ensureCmd(m.currentConfig(), m.voiceAutostart),
@@ -94,23 +110,122 @@ func (m listModel) Init() tea.Cmd {
 	return storeTick(false)
 }
 
+func (m listModel) tabsOrBuiltins() []TabConfig {
+	if len(m.tabs) > 0 {
+		return m.tabs
+	}
+	return defaultTabs()
+}
+
+func (m listModel) currentTab() TabConfig {
+	tabs := m.tabsOrBuiltins()
+	if m.tab < 0 {
+		return tabs[0]
+	}
+	if m.tab >= len(tabs) {
+		return tabs[len(tabs)-1]
+	}
+	return tabs[m.tab]
+}
+
+func (m listModel) currentTabID() string {
+	return m.currentTab().ID
+}
+
+func (m listModel) isConductorTab() bool {
+	return m.currentTab().ID == tabIDConductor
+}
+
+func (m listModel) isCodingTab() bool {
+	return m.currentTab().Category == CategoryCoding
+}
+
+func (m listModel) tabTotal() int {
+	return len(m.tabsOrBuiltins())
+}
+
+// refreshedTabs reloads configurable tabs after settings or the tab manager
+// closes, keeping the same tab selected when it still exists.
+func (m listModel) refreshedTabs() listModel {
+	activeID := m.currentTabID()
+	cfg, err := loadConfig()
+	if err != nil || cfg == nil || len(cfg.Tabs) == 0 {
+		m.tabs = defaultTabs()
+	} else {
+		m.tabs = cfg.Tabs
+	}
+	m.tab = 0
+	found := false
+	for i, tab := range m.tabs {
+		if tab.ID == activeID {
+			m.tab = i
+			found = true
+			break
+		}
+	}
+	if !found {
+		m.tab = min(tabOther, len(m.tabs)-1)
+	}
+	if m.tab >= len(m.tabs) {
+		m.tab = max(0, len(m.tabs)-1)
+	}
+	return m
+}
+
+func (m listModel) tabIndexForTask(t *Task) int {
+	tabs := m.tabsOrBuiltins()
+	if t.TabID != "" {
+		for i, tab := range tabs {
+			if tab.ID == t.TabID {
+				return i
+			}
+		}
+	}
+	category := effectiveCategory(t)
+	for i, tab := range tabs {
+		if tab.Builtin && tab.ID != tabIDConductor && categoryMatchesTab(tab.Category, category) {
+			return i
+		}
+	}
+	return -1
+}
+
 // taskInTab reports whether a task belongs in the active tab. Pending tasks
 // wait in Other until the daemon classifies them.
 func (m listModel) taskInTab(t *Task) bool {
-	c := effectiveCategory(t)
-	switch m.tab {
-	case tabEmail:
-		return c == CategoryEmail
-	case tabCoding:
-		return c == CategoryCoding
-	case tabCalendar:
-		return c == CategoryCalendar
-	case tabConductor:
-		return false
-	default:
-		// Pending tasks wait here until the daemon's classifier moves them.
-		return c == CategoryOther || c == CategoryPending
+	tab := m.currentTab()
+	if t != nil && t.TabID != "" {
+		found := false
+		for _, candidate := range m.tabsOrBuiltins() {
+			if candidate.ID == t.TabID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			// The tab was deleted or the config was edited; fall back to the
+			// built-in tab for the task's category.
+			if !tab.Builtin {
+				return false
+			}
+			return categoryMatchesTab(tab.Category, effectiveCategory(t))
+		}
 	}
+	return taskInTabConfig(tab, t)
+}
+
+// speakFinishNoticesCmd hands every queued completion notice to the conductor.
+// If the voice helper is not ready, the notices stay in the store and a later
+// tick tries again.
+func (m listModel) speakFinishNoticesCmd() tea.Cmd {
+	if m.store == nil || m.conductor == nil || !m.conductor.canSpeakFinishNotice() {
+		return nil
+	}
+	notices := m.store.takeFinishNotices()
+	if len(notices) == 0 {
+		return nil
+	}
+	return m.conductor.speakFinishNotices(notices)
 }
 
 func (m listModel) visibleTasks() []*Task {
@@ -159,11 +274,11 @@ func (m listModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.conductor.ticking = false
-		if m.tab != tabConductor {
+		if !m.isConductorTab() {
 			return m, nil
 		}
 		m.spinnerFrame++
-		return m, m.conductor.tickCmd()
+		return m, tea.Batch(m.speakFinishNoticesCmd(), m.conductor.tickCmd())
 
 	case conductorEventMsg:
 		if m.conductor == nil {
@@ -215,10 +330,10 @@ func (m listModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.spinnerFrame++
-		return m, storeTick(anyProcessing)
+		return m, tea.Batch(storeTick(anyProcessing), m.speakFinishNoticesCmd())
 
 	case tea.KeyMsg:
-		if m.tab == tabConductor && m.view == viewList {
+		if m.isConductorTab() && m.view == viewList {
 			return m.updateConductor(msg)
 		}
 		switch m.view {
@@ -254,18 +369,21 @@ func (m listModel) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "q", "ctrl+c":
 		return m, tea.Quit
 
-	case "1", "2", "3", "4", "5":
-		m.tab = tabKind(int(msg.String()[0] - '1'))
-		m.cursor = 0
-		return m, m.enterTabCmd()
+	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+		idx := int(msg.String()[0] - '1')
+		if idx < m.tabTotal() {
+			m.tab = idx
+			m.cursor = 0
+			return m, m.enterTabCmd()
+		}
 
 	case "tab":
-		m.tab = (m.tab + 1) % tabCount
+		m.tab = (m.tab + 1) % max(1, m.tabTotal())
 		m.cursor = 0
 		return m, m.enterTabCmd()
 
 	case "shift+tab":
-		m.tab = (m.tab + tabCount - 1) % tabCount
+		m.tab = (m.tab + max(1, m.tabTotal()) - 1) % max(1, m.tabTotal())
 		m.cursor = 0
 		return m, m.enterTabCmd()
 
@@ -320,6 +438,9 @@ func (m listModel) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+	case "T":
+		return newTabManagerModel(m, m.width, m.height), nil
+
 	case "c":
 		cfg, _ := loadConfig()
 		if cfg == nil {
@@ -342,7 +463,7 @@ func (m listModel) updateList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			// On the Coding tab, Enter attaches to the live smelt screen
 			// session instead of opening the normal task thread.
-			if m.tab == tabCoding && task.SmeltScreen != "" {
+			if m.isCodingTab() && task.SmeltScreen != "" {
 				m.statusMsg = "Attaching to " + task.SmeltScreen + " — detach with Ctrl-A D"
 				return m, attachSmeltCmd(task)
 			}
@@ -371,7 +492,7 @@ func (m listModel) enterTabCmd() tea.Cmd {
 	if c == nil {
 		return nil
 	}
-	if m.tab == tabConductor {
+	if m.isConductorTab() {
 		cfg := m.currentConfig()
 		if c.client == nil {
 			if !cfg.VoiceEnabled && !m.voiceAutostart && !c.forceVoice {
@@ -386,6 +507,13 @@ func (m listModel) enterTabCmd() tea.Cmd {
 		}
 		if c.helperBackend != "" && cfg.VoiceBackend != c.helperBackend {
 			c.forceVoice = true
+			return tea.Batch(c.ensureCmd(cfg, true), c.tickCmd())
+		}
+		// The shortcut is registered when the helper starts, so a changed
+		// Dictation key takes effect on the next visit by restarting it once.
+		if c.helperHotkey != "" && !strings.EqualFold(c.helperHotkey, effectiveHotkey(cfg)) {
+			c.forceVoice = true
+			c.restartHelper = true
 			return tea.Batch(c.ensureCmd(cfg, true), c.tickCmd())
 		}
 		return tea.Batch(c.resumeCmd(), c.tickCmd())
@@ -409,18 +537,21 @@ func (m listModel) updateConductor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "q", "ctrl+c":
 		return m, tea.Quit
 
-	case "1", "2", "3", "4", "5":
-		m.tab = tabKind(int(msg.String()[0] - '1'))
-		m.cursor = 0
-		return m, m.enterTabCmd()
+	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+		idx := int(msg.String()[0] - '1')
+		if idx < m.tabTotal() {
+			m.tab = idx
+			m.cursor = 0
+			return m, m.enterTabCmd()
+		}
 
 	case "tab":
-		m.tab = (m.tab + 1) % tabCount
+		m.tab = (m.tab + 1) % max(1, m.tabTotal())
 		m.cursor = 0
 		return m, m.enterTabCmd()
 
 	case "shift+tab":
-		m.tab = (m.tab + tabCount - 1) % tabCount
+		m.tab = (m.tab + max(1, m.tabTotal()) - 1) % max(1, m.tabTotal())
 		m.cursor = 0
 		return m, m.enterTabCmd()
 
@@ -436,7 +567,11 @@ func (m listModel) updateConductor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, c.stopSpeaking()
 
 	case "r":
+		c.restartHelper = true
 		return m, tea.Batch(c.ensureCmd(m.currentConfig(), true), c.tickCmd())
+
+	case "T":
+		return newTabManagerModel(m, m.width, m.height), nil
 
 	case "c":
 		cfg := m.currentConfig()
@@ -461,6 +596,7 @@ func (m listModel) restored(store *Store, w, h int) listModel {
 	m.store = store
 	m.width, m.height = w, h
 	m.view = viewList
+	m = m.refreshedTabs()
 	if n := len(m.visibleTasks()); n == 0 {
 		m.cursor = 0
 	} else if m.cursor >= n {
@@ -495,16 +631,40 @@ func (m listModel) updateAddDesc(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.view = viewList
 		return m, nil
 	case "enter":
-		m.store.addTask(
+		tab := m.currentTab()
+		category := CategoryPending
+		tabID := ""
+		switch tab.ID {
+		case tabIDEmail:
+			category = CategoryEmail
+		case tabIDCoding:
+			category = CategoryCoding
+		case tabIDCalendar:
+			category = CategoryCalendar
+		case tabIDOther, tabIDConductor:
+			category = CategoryPending
+		default:
+			if tab.Category != CategoryPending && tab.Category != "" {
+				category = tab.Category
+			}
+			tabID = tab.ID
+		}
+		m.store.addTaskInTab(
 			strings.TrimSpace(m.inputTitle.Value()),
 			strings.TrimSpace(m.inputDesc.Value()),
+			category,
+			nil,
+			false,
+			tabID,
 		)
-		// Show the new task immediately in Other while the daemon classifies it.
-		m.tab = tabOther
 		if n := len(m.visibleTasks()); n > 0 {
 			m.cursor = n - 1
 		}
-		m.statusMsg = "Task queued for classification"
+		if category == CategoryPending {
+			m.statusMsg = "Task queued for classification"
+		} else {
+			m.statusMsg = "Task added"
+		}
 		m.view = viewList
 		return m, nil
 	case "ctrl+c":
@@ -560,7 +720,7 @@ func (m listModel) updateTags(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m listModel) View() string {
-	if m.view == viewList && m.tab == tabConductor && m.conductor != nil {
+	if m.view == viewList && m.isConductorTab() && m.conductor != nil {
 		return m.conductor.render(m.width, m.height)
 	}
 	switch m.view {
@@ -607,56 +767,125 @@ func (m listModel) renderInput(section, label string, input textinput.Model, hel
 // carries its task count, so the bar reads as one organised strip.
 func (m listModel) renderTabs(width int) string {
 	width = screenWidth(width)
-	counts := make([]int, tabCount)
+	tabs := m.tabsOrBuiltins()
+	total := len(tabs)
+	if total == 0 {
+		return padVisible("", width)
+	}
+	counts := make([]int, total)
 	for _, t := range m.store.Tasks {
-		switch effectiveCategory(t) {
-		case CategoryEmail:
-			counts[tabEmail]++
-		case CategoryCoding:
-			counts[tabCoding]++
-		case CategoryCalendar:
-			counts[tabCalendar]++
-		default:
-			counts[tabOther]++
+		if idx := m.tabIndexForTask(t); idx >= 0 && idx < len(counts) {
+			counts[idx]++
 		}
 	}
 
+	showCounts := width >= total*14
+	showGlyphs := width >= total*13
 	gap := 1
-	if width < int(tabCount)*14 {
+	if width < total*10 {
 		gap = 0
 	}
-	avail := width - (int(tabCount)-1)*gap
-	if avail < int(tabCount)*4 {
-		avail = int(tabCount) * 4
-	}
-	base := avail / int(tabCount)
-	rem := avail % int(tabCount)
-
-	var b strings.Builder
-	showCounts := width >= int(tabCount)*16
-	for i, label := range tabLabels {
-		segW := base
-		if i < rem {
-			segW++
+	prefix := func(i int) string {
+		if showCounts {
+			return fmt.Sprintf(" %d ", i+1)
 		}
-		count := counts[i]
-		if tabKind(i) == tabConductor {
-			switch {
-			case m.conductor != nil && m.conductor.live():
-				count = -1 // live dot
-			default:
-				count = -2 // offline dot
+		return fmt.Sprintf("%d ", i+1)
+	}
+	label := func(tab TabConfig) string {
+		if showGlyphs {
+			return tabGlyph(tab) + " " + tab.Name
+		}
+		return tab.Name
+	}
+	countLabel := func(i int, tab TabConfig) string {
+		if tab.ID == tabIDConductor {
+			if m.conductor != nil && m.conductor.live() {
+				return "●"
+			}
+			return "○"
+		}
+		return fmt.Sprintf("%d", counts[i])
+	}
+
+	// Size tabs to their content when there is room, then spread the leftover
+	// columns evenly. Equal-width segments are the fallback on narrow screens.
+	widths := make([]int, total)
+	natural := (total - 1) * gap
+	for i, tab := range tabs {
+		w := lipgloss.Width(prefix(i)) + lipgloss.Width(label(tab)) + 1
+		if showCounts {
+			w += lipgloss.Width(countLabel(i, tab)) + 1
+		}
+		widths[i] = w
+		natural += w
+	}
+	if natural <= width {
+		extra := width - natural
+		for i := range widths {
+			widths[i] += extra / total
+			if i < extra%total {
+				widths[i]++
 			}
 		}
-		if !showCounts {
-			count = -3 // no room for counts; keep labels readable
+	} else {
+		avail := width - (total-1)*gap
+		if avail < total*4 {
+			avail = total * 4
 		}
-		b.WriteString(renderTabSegment(i, label, count, tabKind(i) == m.tab, segW))
-		if gap > 0 && i < int(tabCount)-1 {
+		base := avail / total
+		rem := avail % total
+		for i := range widths {
+			widths[i] = base
+			if i < rem {
+				widths[i]++
+			}
+		}
+	}
+
+	var b strings.Builder
+	for i, tab := range tabs {
+		count := -3
+		if showCounts {
+			count = counts[i]
+			if tab.ID == tabIDConductor {
+				if m.conductor != nil && m.conductor.live() {
+					count = -1
+				} else {
+					count = -2
+				}
+			}
+		}
+		b.WriteString(renderTabSegment(i, label(tab), count, i == m.tab, widths[i]))
+		if gap > 0 && i < total-1 {
 			b.WriteString(strings.Repeat(" ", gap))
 		}
 	}
 	return padVisible(b.String(), width)
+}
+
+func tabGlyph(tab TabConfig) string {
+	switch tab.ID {
+	case tabIDEmail:
+		return "✉"
+	case tabIDCoding:
+		return "⌘"
+	case tabIDCalendar:
+		return "◷"
+	case tabIDConductor:
+		return "◉"
+	case tabIDOther:
+		return "◇"
+	}
+	switch tab.Category {
+	case CategoryEmail:
+		return "✉"
+	case CategoryCoding:
+		return "⌘"
+	case CategoryCalendar:
+		return "◷"
+	default:
+		return "◆"
+	}
 }
 
 func renderTabSegment(index int, label string, count int, active bool, width int) string {
@@ -718,7 +947,7 @@ func (m listModel) renderList() string {
 	if m.statusMsg != "" {
 		statusLines = 1
 	}
-	maxRows := inner - 3 - statusLines // heading, tabs, column labels
+	maxRows := inner - 4 - statusLines // heading, rule, tabs, column labels
 	if maxRows < 1 {
 		maxRows = 1
 	}
@@ -749,8 +978,9 @@ func (m listModel) renderList() string {
 
 	heading := m.renderListHeading(len(tasks), start, end, width)
 	columns := renderListColumns(width)
+	rule := styleBorderRule.Render(strings.Repeat("─", width))
 
-	body := heading + "\n" + m.renderTabs(width) + "\n" + columns
+	body := heading + "\n" + m.renderTabs(width) + "\n" + rule + "\n" + columns
 	if len(rows) > 0 {
 		body += "\n" + strings.Join(rows, "\n")
 	}
@@ -762,9 +992,6 @@ func (m listModel) renderList() string {
 }
 
 func (m listModel) renderListHeading(total, start, end, width int) string {
-	var counts []string
-	counts = append(counts, fmt.Sprintf("%d %s", total, plural(total, "task", "tasks")))
-
 	unread, active := 0, 0
 	for _, t := range m.visibleTasks() {
 		if t.HasUnread {
@@ -774,21 +1001,24 @@ func (m listModel) renderListHeading(total, start, end, width int) string {
 			active++
 		}
 	}
+
+	left := styleTitle.Render(m.currentTab().Name)
+
+	pills := []string{styleStatPill.Render(fmt.Sprintf("%d %s", total, plural(total, "task", "tasks")))}
 	if unread > 0 {
-		counts = append(counts, styleUnreadDot.Render(fmt.Sprintf("%d unread", unread)))
+		pills = append(pills, styleStatPillHot.Render(fmt.Sprintf("%d unread", unread)))
 	}
 	if active > 0 {
-		counts = append(counts, styleStatusInProg.Render(fmt.Sprintf("%d active", active)))
+		pills = append(pills, styleStatPillActive.Render(fmt.Sprintf("%d active", active)))
 	}
 	if m.filterQuery != "" {
-		counts = append(counts, styleMuted.Render(fmt.Sprintf("filter %q", m.filterQuery)))
+		pills = append(pills, styleStatPill.Render(fmt.Sprintf("filter: %s", m.filterQuery)))
 	}
 	if total > end-start {
-		counts = append(counts, styleMuted.Render(fmt.Sprintf("%d–%d", start+1, end)))
+		pills = append(pills, styleStatPill.Render(fmt.Sprintf("%d–%d", start+1, end)))
 	}
 
-	left := styleTitle.Render(tabLabels[m.tab])
-	right := strings.Join(counts, styleMuted.Render(" · "))
+	right := strings.Join(pills, " ")
 	gap := width - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 1 {
 		right = styleMuted.Render(fmt.Sprintf("%d tasks", total))
@@ -837,7 +1067,7 @@ func (m listModel) renderTaskRow(t *Task, selected bool, width int) string {
 	if selected {
 		stStyle = stStyle.Background(colorSelected)
 	}
-	status := stStyle.Render(statusText)
+	status := stStyle.Padding(0, 1).Render(statusText)
 
 	meta := ""
 	metaStyle := styleMuted
@@ -893,11 +1123,11 @@ func (m listModel) renderTaskRow(t *Task, selected bool, width int) string {
 }
 
 func (m listModel) emptyRows(max int) []string {
-	msg := "No tasks in " + tabLabels[m.tab] + " yet. Press n to add one."
+	msg := "No tasks in " + m.currentTab().Name + " yet. Press n to add one."
 	switch {
 	case m.filterQuery != "":
 		msg = fmt.Sprintf("No tasks match filter %q. Press / to change it.", m.filterQuery)
-	case m.tab == tabOther:
+	case m.currentTabID() == tabIDOther:
 		msg = "No uncategorised tasks. New tasks wait here until the classifier routes them."
 	}
 	rows := []string{"  " + styleMuted.Render(msg)}
@@ -928,22 +1158,22 @@ func (m listModel) topBarRight() string {
 
 func (m listModel) footerHints() []keyHint {
 	enterHelp := "open"
-	if m.tab == tabCoding {
+	if m.isCodingTab() {
 		enterHelp = "open/attach"
 	}
 	return []keyHint{
-		{key: "1-5", label: "tabs"},
-		{key: "tab", label: "next"},
 		{key: "n", label: "new"},
 		{key: "enter", label: enterHelp},
 		{key: "s", label: "status"},
-		{key: "t", label: "tags"},
+		{key: "T", label: "tabs"},
 		{key: "/", label: "filter"},
+		{key: "t", label: "tags"},
 		{key: "d", label: "delete"},
-		{key: "R", label: "reload"},
-		{key: "K", label: "skills"},
 		{key: "c", label: "config"},
 		{key: "q", label: "quit"},
+		{key: "K", label: "skills"},
+		{key: "R", label: "reload"},
+		{key: "tab", label: "next tab"},
 	}
 }
 

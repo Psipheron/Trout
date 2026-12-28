@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bufio"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,6 +105,137 @@ func TestConductorResumeWhileLoadingDoesNotClaimMicUnavailable(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(c.status), "unavailable") {
 		t.Fatalf("resume during loading mislabelled the mic: %q", c.status)
+	}
+}
+
+func TestConductorDictationBargesInAndRestoresState(t *testing.T) {
+	c := newConductorTab(false)
+	// No socket: bargeIn skips Stop, and handleEvent skips the follow-up wait.
+	c.client = nil
+	c.micReady = true
+	c.ttsReady = true
+	c.speaking = true
+	c.running = true
+	c.turn = 3
+	c.listening = false
+
+	if cmd := c.handleEvent(nil, conductor.Event{Type: conductor.EventDictate, State: "recording"}); cmd != nil {
+		t.Fatal("without a client there is no event loop to wait on")
+	}
+	if !c.dictating || c.state != "dictating" {
+		t.Fatalf("state = %q dictating=%v, want dictating", c.state, c.dictating)
+	}
+	if c.speaking || c.running {
+		t.Fatal("a new dictation should interrupt the answer that was playing")
+	}
+	if c.turn != 4 {
+		t.Fatalf("turn = %d, want 4 so the old reply is discarded", c.turn)
+	}
+	if !c.speakReplies || !c.listening {
+		t.Fatalf("dictation should speak and capture: speakReplies=%v listening=%v", c.speakReplies, c.listening)
+	}
+
+	c.handleEvent(nil, conductor.Event{Type: conductor.EventDictate, State: "processing"})
+	if c.dictating || c.state != "thinking" {
+		t.Fatalf("state = %q dictating=%v, want thinking", c.state, c.dictating)
+	}
+
+	c.handleEvent(nil, conductor.Event{Type: conductor.EventDictate, State: "idle"})
+	if c.dictating {
+		t.Fatal("an empty dictation should clear the dictating flag")
+	}
+	if c.listening {
+		t.Fatal("an empty dictation should restore the paused microphone")
+	}
+	if c.state != "ready" {
+		t.Fatalf("state = %q, want ready", c.state)
+	}
+}
+
+func TestConductorDictationPauseIsIgnored(t *testing.T) {
+	c := newConductorTab(false)
+	c.client = &conductor.Client{}
+	c.dictating = true
+	c.listening = true
+
+	if cmd := c.pauseCmd(); cmd != nil {
+		t.Fatal("leaving the tab must not pause capture in the middle of a dictation")
+	}
+	if !c.listening {
+		t.Fatal("pause should leave the dictation listening state alone")
+	}
+}
+
+func TestConductorHotkeyUnavailableIsReportedOnce(t *testing.T) {
+	c := newConductorTab(false)
+	before := len(c.entries)
+	ev := conductor.Event{
+		Type:    conductor.EventHotkey,
+		State:   "unavailable",
+		Text:    "ctrl+alt+space",
+		Message: "⌃⌥Space is already used by another app",
+	}
+	c.handleEvent(nil, ev)
+	c.handleEvent(nil, ev)
+
+	if c.hotkeyLabel == "" || c.helperHotkey != "ctrl+alt+space" {
+		t.Fatalf("hotkey label/spec = %q / %q", c.hotkeyLabel, c.helperHotkey)
+	}
+	if got := len(c.entries) - before; got != 1 {
+		t.Fatalf("warnings appended = %d, want 1", got)
+	}
+}
+
+func TestConductorHotkeyOffClearsLabel(t *testing.T) {
+	c := newConductorTab(false)
+	c.hotkeyLabel = "⌃⌥Space"
+	c.handleEvent(nil, conductor.Event{Type: conductor.EventHotkey, State: "ready", Text: "off"})
+
+	if c.helperHotkey != "off" {
+		t.Fatalf("helperHotkey = %q, want off", c.helperHotkey)
+	}
+	if c.hotkeyLabel != "" {
+		t.Fatalf("label = %q, want cleared so the UI stops advertising a disabled key", c.hotkeyLabel)
+	}
+}
+
+func TestConductorSpokenLeavesSpeakingWhenMicPaused(t *testing.T) {
+	c := newConductorTab(false)
+	c.micReady = true
+	c.listening = false
+	c.state = "speaking"
+	c.speaking = true
+
+	c.handleEvent(nil, conductor.Event{Type: conductor.EventSpoken})
+
+	if c.speaking {
+		t.Fatal("spoken should clear the speaking flag")
+	}
+	if c.state != "ready" {
+		t.Fatalf("state = %q, want ready after the reply drained with the mic paused", c.state)
+	}
+}
+
+func TestNeedsHelperRestart(t *testing.T) {
+	cases := []struct {
+		name                   string
+		force, requested       bool
+		helperBackend, backend string
+		want                   bool
+	}{
+		{"explicit r restarts", true, true, "kokoro", "kokoro", true},
+		{"explicit r restarts even without a known helper", true, true, "", "kokoro", true},
+		{"backend change restarts", true, false, "kokoro", "pocket", true},
+		{"plain reconnect keeps the helper", true, false, "kokoro", "kokoro", false},
+		{"non-forced never restarts", false, false, "kokoro", "pocket", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := needsHelperRestart(tc.force, tc.requested, tc.helperBackend, tc.backend); got != tc.want {
+				t.Fatalf("needsHelperRestart(%v, %v, %q, %q) = %v, want %v",
+					tc.force, tc.requested, tc.helperBackend, tc.backend, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -252,5 +386,175 @@ esac
 	fresh, _ := loadStore()
 	if got := fresh.findTask(task.ID); got == nil || got.Status != StatusTodo {
 		t.Fatalf("task after stop = %+v", got)
+	}
+}
+
+func TestConductorCreateTaskArmsFinishNotice(t *testing.T) {
+	withTempStore(t)
+	store := &Store{}
+	tools := newConductorTools(defaultConfig(), store)
+
+	if _, err := tools.dispatch("create_task", map[string]any{
+		"title":            "Fix parser",
+		"description":      "Keep the grammar intact.",
+		"category":         "coding",
+		"project_path":     "/tmp/project",
+		"notify_on_finish": true,
+	}); err != nil {
+		t.Fatalf("create_task: %v", err)
+	}
+	fresh, err := loadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := fresh.Tasks[0]
+	if !task.NotifyOnFinish {
+		t.Fatal("create_task did not arm notify_on_finish")
+	}
+	if !strings.Contains(tools.Actions()[0], "notify on finish") {
+		t.Fatalf("action did not mention the opt-in notice: %q", tools.Actions())
+	}
+
+	queueTaskFinishNotice(fresh, task.ID, finishDone, "")
+	fresh, err = loadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fresh.Notices) != 1 || fresh.Notices[0].Message != "Done: Fix parser." {
+		t.Fatalf("queued notice = %+v", fresh.Notices)
+	}
+	if fresh.findTask(task.ID).NotifyOnFinish {
+		t.Fatal("finish notice should consume the one-shot flag")
+	}
+}
+
+func TestConductorSendPromptCanRearmFinishNotice(t *testing.T) {
+	withTempStore(t)
+	store := &Store{}
+	task := store.addTaskWithCategory("Draft release note", "", CategoryOther, nil)
+	tools := newConductorTools(defaultConfig(), store)
+
+	if _, err := tools.dispatch("send_task_prompt", map[string]any{
+		"id":               task.ID,
+		"prompt":           "Mention the breaking change.",
+		"notify_on_finish": true,
+	}); err != nil {
+		t.Fatalf("send_task_prompt: %v", err)
+	}
+	fresh, err := loadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fresh.findTask(task.ID).NotifyOnFinish {
+		t.Fatal("send_task_prompt did not re-arm notify_on_finish")
+	}
+}
+
+func TestConductorFinishNoticesWaitForVoice(t *testing.T) {
+	withTempStore(t)
+	c := newConductorTab(false)
+	if c.canSpeakFinishNotice() {
+		t.Fatal("a conductor without a live voice helper must not drain notices")
+	}
+	if cmd := c.speakFinishNotices([]FinishNotice{{Message: "Done: one."}}); cmd != nil {
+		t.Fatal("speakFinishNotices returned a command without a client")
+	}
+
+	store := &Store{}
+	task := store.addTask("One", "")
+	store.setNotifyOnFinish(task.ID, true)
+	queueTaskFinishNotice(store, task.ID, finishDone, "")
+	fresh, err := loadStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fresh.Notices) != 1 {
+		t.Fatalf("queued notices = %+v, want one left for the conductor", fresh.Notices)
+	}
+}
+
+func TestConductorSchemasExposeNotifyOnFinish(t *testing.T) {
+	tools := newConductorTools(defaultConfig(), &Store{})
+	for _, name := range []string{"create_task", "send_task_prompt"} {
+		found := false
+		for _, schema := range tools.schemas() {
+			if schema.Name != name {
+				continue
+			}
+			_, found = schema.Properties["notify_on_finish"]
+		}
+		if !found {
+			t.Errorf("%s does not expose notify_on_finish", name)
+		}
+	}
+}
+
+func TestConductorSpeaksFinishNotice(t *testing.T) {
+	socket := filepath.Join(os.TempDir(), fmt.Sprintf("trout-voice-test-%d.sock", os.Getpid()))
+	_ = os.Remove(socket)
+	t.Cleanup(func() { _ = os.Remove(socket) })
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	commands := make(chan []conductor.Command, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			commands <- nil
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		var got []conductor.Command
+		for {
+			cmd, err := conductor.ReadCommand(reader)
+			if err != nil {
+				break
+			}
+			got = append(got, cmd)
+			if cmd.Type == conductor.CommandSpeakEnd {
+				break
+			}
+		}
+		commands <- got
+	}()
+
+	client, err := conductor.Dial(socket)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer client.Close()
+
+	c := newConductorTab(false)
+	c.client = client
+	c.cfg = defaultConfig()
+	c.state = "ready"
+	c.ttsReady = true
+	before := len(c.entries)
+
+	cmd := c.speakFinishNotices([]FinishNotice{{Message: "Done: Build the thing."}})
+	if cmd == nil {
+		t.Fatal("expected a speak command")
+	}
+	msg, ok := cmd().(conductorSpeakMsg)
+	if !ok || msg.err != nil {
+		t.Fatalf("speak result = %#v", msg)
+	}
+	if len(c.entries) != before+1 || !strings.Contains(c.entries[len(c.entries)-1].text, "Done: Build the thing.") {
+		t.Fatalf("conductor entries = %+v", c.entries)
+	}
+
+	got := <-commands
+	if len(got) < 2 {
+		t.Fatalf("voice commands = %+v", got)
+	}
+	if got[0].Type != conductor.CommandSpeak || !strings.Contains(got[0].Text, "Done: Build the thing.") {
+		t.Fatalf("first command = %+v", got[0])
+	}
+	if got[len(got)-1].Type != conductor.CommandSpeakEnd {
+		t.Fatalf("last command = %+v", got[len(got)-1])
 	}
 }

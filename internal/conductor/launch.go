@@ -80,7 +80,10 @@ type LaunchOptions struct {
 	BinaryPath string
 	Backend    string // "pocket" | "kokoro"
 	Voice      string
-	Timeout    time.Duration
+	// Hotkey is the system-wide dictation shortcut, e.g. "ctrl+alt+space" or
+	// "off". It is registered by the helper when it starts.
+	Hotkey  string
+	Timeout time.Duration
 	// Restart shuts down an existing helper first. Used when the configured TTS
 	// backend changed, because the backend is selected when the helper starts.
 	Restart bool
@@ -149,7 +152,7 @@ func EnsureDaemonWithOptions(opts LaunchOptions) (*Client, error) {
 	}
 	defer log.Close()
 
-	cmd := exec.Command(binaryPath, "--socket", socketPath, "--backend", backend, "--voice", voice)
+	cmd := exec.Command(binaryPath, launchArgs(socketPath, backend, voice, opts.Hotkey)...)
 	cmd.Stdout = log
 	cmd.Stderr = log
 	cmd.Env = os.Environ()
@@ -180,6 +183,16 @@ func EnsureDaemonWithOptions(opts LaunchOptions) (*Client, error) {
 		"voice helper did not open %s within %s (%v); see %s",
 		socketPath, timeout, lastErr, LogPath(socketPath),
 	)
+}
+
+// launchArgs is the helper command line. The dictation hotkey is optional so
+// older helpers keep working, and "off" is passed through to disable it.
+func launchArgs(socketPath, backend, voice, hotkey string) []string {
+	args := []string{"--socket", socketPath, "--backend", backend, "--voice", voice}
+	if hotkey = strings.TrimSpace(hotkey); hotkey != "" {
+		args = append(args, "--hotkey", hotkey)
+	}
+	return args
 }
 
 func stopDaemon(socketPath string) {

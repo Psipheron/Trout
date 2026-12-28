@@ -34,25 +34,30 @@ func screenSessionExists(name string) bool {
 
 // delegateCodingTask starts a detached smelt session and records it on the task.
 func delegateCodingTask(cfg *Config, task *Task, store *Store) {
+	runCfg := configForTask(cfg, task)
+	fail := func(comment, reason string) {
+		store.addComment(task.ID, "agent", comment, nil, nil)
+		queueTaskFinishNotice(store, task.ID, finishFailed, reason)
+	}
 	project, err := resolveCodingProject(cfg, task)
 	if err != nil {
-		store.addComment(task.ID, "agent", fmt.Sprintf("*Could not start smelt: %s*", err), nil, nil)
+		fail(fmt.Sprintf("*Could not start smelt: %s*", err), err.Error())
 		return
 	}
 	screen, err := smelt.FindScreen()
 	if err != nil {
-		store.addComment(task.ID, "agent", fmt.Sprintf("*Could not start smelt: %s*", err), nil, nil)
+		fail(fmt.Sprintf("*Could not start smelt: %s*", err), err.Error())
 		return
 	}
 	smeltBin, err := smelt.FindBinary()
 	if err != nil {
-		store.addComment(task.ID, "agent", fmt.Sprintf("*Could not start smelt: %s*", err), nil, nil)
+		fail(fmt.Sprintf("*Could not start smelt: %s*", err), err.Error())
 		return
 	}
 
 	promptPath, err := writeSmeltPrompt(task, project)
 	if err != nil {
-		store.addComment(task.ID, "agent", fmt.Sprintf("*Could not write smelt prompt: %s*", err), nil, nil)
+		fail(fmt.Sprintf("*Could not write smelt prompt: %s*", err), err.Error())
 		return
 	}
 
@@ -62,10 +67,8 @@ func delegateCodingTask(cfg *Config, task *Task, store *Store) {
 	// there is no session at all.
 	store.setSmelt(task.ID, name, "", project)
 	started := time.Now()
-	if out, err := smelt.StartScreen(screen, smeltBin, name, project, promptPath); err != nil {
-		store.addComment(task.ID, "agent",
-			fmt.Sprintf("*Could not start smelt session: %s*\n\n```\n%s\n```", err, out),
-			nil, nil)
+	if out, err := smelt.StartScreen(screen, smeltBin, name, project, promptPath, runCfg.Model); err != nil {
+		fail(fmt.Sprintf("*Could not start smelt session: %s*\n\n```\n%s\n```", err, out), err.Error())
 		return
 	}
 	// Capture the smelt session id so Enter can reopen the saved session even
@@ -73,9 +76,7 @@ func delegateCodingTask(cfg *Config, task *Task, store *Store) {
 	// than five seconds to become visible in `smelt status`.
 	sessionID := smelt.WaitForSession(project, started, 10*time.Second)
 	if sessionID == "" && !smelt.ScreenExists(name) {
-		store.addComment(task.ID, "agent",
-			fmt.Sprintf("*Could not start smelt: the screen session exited before smelt became attachable.*\n\nProject: `%s`\n\nPress enter on the Coding tab to retry from the saved prompt.", project),
-			nil, nil)
+		fail(fmt.Sprintf("*Could not start smelt: the screen session exited before smelt became attachable.*\n\nProject: `%s`\n\nPress enter on the Coding tab to retry from the saved prompt.", project), "the coding agent could not start")
 		return
 	}
 
@@ -215,12 +216,12 @@ func resumeSmeltScreen(task *Task, name string) (*exec.Cmd, error) {
 // before a resumable smelt session id was recorded. The prompt written at
 // delegation time is still on disk, so start it again and attach.
 func relaunchSmeltScreen(task *Task, name string) (*exec.Cmd, error) {
+	cfg, _ := loadConfig()
+	if cfg == nil {
+		cfg = defaultConfig()
+	}
 	project := task.SmeltProject
 	if project == "" || !existingDir(project) {
-		cfg, _ := loadConfig()
-		if cfg == nil {
-			cfg = defaultConfig()
-		}
 		var err error
 		project, err = resolveCodingProject(cfg, task)
 		if err != nil {
@@ -239,7 +240,8 @@ func relaunchSmeltScreen(task *Task, name string) (*exec.Cmd, error) {
 	if err != nil {
 		return nil, err
 	}
-	if out, err := smelt.StartScreen(screen, smeltBin, name, project, promptPath); err != nil {
+	runCfg := configForTask(cfg, task)
+	if out, err := smelt.StartScreen(screen, smeltBin, name, project, promptPath, runCfg.Model); err != nil {
 		return nil, fmt.Errorf("restart smelt: %w\n%s", err, out)
 	}
 	return smelt.AttachCommand(name)

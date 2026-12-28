@@ -1,0 +1,345 @@
+diff --git a/native/linear.m b/native/linear.m
+index bb0d8aa..be218b5 100644
+--- a/native/linear.m
++++ b/native/linear.m
+@@ -147,6 +147,7 @@ static void report(char *error, size_t capacity, NSString *message) {
+ @interface EmlxPrivPool : NSObject {
+ @public
+     NSMutableArray<id<MTLBuffer>> *bufs;
++    size_t bytes;
+ }
+ @end
+ @implementation EmlxPrivPool
+@@ -317,6 +318,7 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
+         linear->has_native_nax = native_nax;
+         linear->priv_pool = [EmlxPrivPool new];
+         linear->priv_pool->bufs = [NSMutableArray array];
++        linear->priv_pool->bytes = 0;
+         NSString *source = [NSString stringWithUTF8String:shader_source];
+         MTLCompileOptions *options = [MTLCompileOptions new];
+         if (!linear->queue || !source || !options) {
+@@ -1832,6 +1834,7 @@ static id<MTLBuffer> pool_take(EmlxLinear *linear, size_t bytes) {
+                 if (b.length == bytes) {
+                     recycled = b;
+                     [arr removeObjectAtIndex:i - 1];
++                    linear->priv_pool->bytes -= b.length;
+                     break;
+                 }
+             }
+@@ -1863,8 +1866,12 @@ void emlx_pool_recycle(void *pool_handle, void *memory) {
+         EmlxPrivPool *pool = (__bridge EmlxPrivPool *)pool_handle;
+         bool kept = false;
+         @synchronized(pool) {
+-            if (pool->bufs.count < 160) {
++            // Bound pooled memory; exact-size reuse only, so an unbounded pool
++            // accumulates multi-GiB KV buffers across requests of varying lengths.
++            const size_t cap = (size_t)2 << 30;
++            if (pool->bufs.count < 32 && buf.length <= cap && pool->bytes <= cap - buf.length) {
+                 [pool->bufs addObject:buf];
++                pool->bytes += buf.length;
+                 kept = true;
+             }
+         }
+diff --git a/native/qwen35.inc b/native/qwen35.inc
+index dfb9319..2384ac3 100644
+--- a/native/qwen35.inc
++++ b/native/qwen35.inc
+@@ -134,7 +134,7 @@ typedef struct {
+     uint32_t hidden, inter, vocab;
+     uint32_t nq, nk, head_dim, rotary;
+     uint32_t linear_nk, linear_nv, linear_dk, linear_dv, conv_kernel, linear_sigmoid_gate;
+-    uint32_t base_pos, kv_fp16;
++    uint32_t base_pos, kv_gate;
+     float eps, norm_offset, rope_theta;
+     // Optional Prism Hadamard sign table (signs_buf == NULL disables Hadamard):
+     void *signs_buf;
+@@ -830,7 +830,7 @@ bool emlx_qwen35_forward(void *handle,
+                                            cfg->conv_kernel, cfg->linear_sigmoid_gate, 0u, 0u,
+                                            cfg->eps, 1.0f, 0.0f, 0}
+                         : (AttentionShape){cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
+-                                           0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
++                                           0u, cfg->kv_gate, cfg->rotary,
+                                            (uint32_t)(cfg->base_pos + count - 1u),
+                                            cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
+                     memories[l] = attention_memory_mtl4(linear, m4, enc4, &did_blit, old, as);
+@@ -863,7 +863,7 @@ bool emlx_qwen35_forward(void *handle,
+                                        cfg->conv_kernel, cfg->linear_sigmoid_gate, 0u, 0u,
+                                        cfg->eps, 1.0f, 0.0f, 0}
+                     : (AttentionShape){cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
+-                                       0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
++                                       0u, cfg->kv_gate, cfg->rotary,
+                                        (uint32_t)(cfg->base_pos + count - 1u),
+                                        cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
+                 memories[l] = attention_memory_batched(linear, command, &blit, old, as);
+@@ -1059,7 +1059,7 @@ bool emlx_qwen35_forward(void *handle,
+                 q35_barrier_all(encoder, a);
+ 
+                 // 2b. GQA prepare + NAX FlashAttention (prefill) or FlashAttention (decode)
+-                if (use_nax && cfg->kv_fp16 && p->prefill_gqa_flash_nax &&
++                if (use_nax && cfg->kv_gate == 2u && p->prefill_gqa_flash_nax &&
+                     cfg->head_dim % 64u == 0u && cfg->head_dim <= 256u) {
+                     uint32_t q_grp = 1u;
+                     size_t padded_rows = ((count + 63u) / 64u) * 64u;
+@@ -1098,7 +1098,7 @@ bool emlx_qwen35_forward(void *handle,
+                     for (size_t t0 = 0; t0 < count; t0 += 16u) {
+                         size_t span = MIN((size_t)16u, count - t0);
+                         AttentionShape as = {cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
+-                                             0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
++                                             0u, cfg->kv_gate, cfg->rotary,
+                                              (uint32_t)(cfg->base_pos + t0),
+                                              cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
+                         Q35AttnWindow win = {(uint32_t)span, 0u, 0u, 0u, 0u, 0u};
+@@ -1122,7 +1122,7 @@ bool emlx_qwen35_forward(void *handle,
+                     q35_barrier2(encoder, memories[l], a->qkv);
+ 
+                     AttentionShape as = {cfg->nk, cfg->nq, cfg->head_dim, cfg->head_dim,
+-                                         0u, cfg->kv_fp16 ? 2u : 1u, cfg->rotary,
++                                         0u, cfg->kv_gate, cfg->rotary,
+                                          cfg->base_pos,
+                                          cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
+                     [encoder setComputePipelineState:linear->pipelines[GqaFlash]];
+diff --git a/src/checkpoint.rs b/src/checkpoint.rs
+index 062fac3..fc381fe 100644
+--- a/src/checkpoint.rs
++++ b/src/checkpoint.rs
+@@ -270,9 +270,10 @@ impl Checkpoint {
+             if !meta.is_file() || meta.len() < 8 {
+                 return Err(format!("not a regular SafeTensors file: {file}"));
+             }
+-            // SAFETY: immutable model shards, mapped privately read-only. The map
++            // SAFETY: immutable model shards, mapped shared read-only so clean
++            // file-cache pages can be invalidated after GPU packing. The map
+             // is retained for every range, and no raw view escapes Checkpoint.
+-            let mmap = unsafe { MmapOptions::new().map_copy_read_only(&source) }
++            let mmap = unsafe { MmapOptions::new().map(&source) }
+                 .map_err(|e| format!("mapping {file}: {e}"))?;
+             let tensors = SafeTensors::deserialize(&mmap).map_err(|e| format!("{file}: {e}"))?;
+             for (name, tensor) in tensors.tensors() {
+@@ -323,7 +324,7 @@ impl Checkpoint {
+                         .map_err(|e| format!("{}/dspark.safetensors: {e}", dspark_dir))?;
+                     if meta.is_file() && meta.len() >= 8 {
+                         // SAFETY: immutable sidecar shard mapped privately read-only for Checkpoint lifetime.
+-                        let mmap = unsafe { MmapOptions::new().map_copy_read_only(&source) }
++                        let mmap = unsafe { MmapOptions::new().map(&source) }
+                             .map_err(|e| format!("mapping {}/dspark.safetensors: {e}", dspark_dir))?;
+                         let tensors = SafeTensors::deserialize(&mmap)
+                             .map_err(|e| format!("{}/dspark.safetensors: {e}", dspark_dir))?;
+@@ -1078,6 +1079,26 @@ impl Checkpoint {
+         self.shared_budget
+     }
+ 
++    /// Drop clean file-backed pages of the mapped model shards without unmapping
++    /// them. Weights already packed into Metal shared buffers are unaffected;
++    /// any remaining mmap-backed tensor faults back from disk on next use.
++    pub fn release_file_cache(&self) {
++        #[cfg(unix)]
++        unsafe extern "C" {
++            fn msync(addr: *mut std::ffi::c_void, len: usize, flags: i32) -> i32;
++        }
++        for mmap in &self.shards {
++            #[cfg(target_os = "macos")]
++            unsafe {
++                msync(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len(), 0x0002);
++            }
++            #[cfg(all(unix, not(target_os = "macos")))]
++            unsafe {
++                msync(mmap.as_ptr() as *mut std::ffi::c_void, mmap.len(), 2);
++            }
++        }
++    }
++
+     pub(crate) fn entry_id(&self, name: &str) -> Option<usize> {
+         self.entry_index.get(name).copied()
+     }
+diff --git a/src/dflash2.rs b/src/dflash2.rs
+index d509c58..2034945 100644
+--- a/src/dflash2.rs
++++ b/src/dflash2.rs
+@@ -429,6 +429,13 @@ enum CodebookStorage {
+     },
+ }
+ 
++impl DFlash2 {
++    /// Release clean file-cache pages of the draft checkpoint's mmap'd shards.
++    pub fn release_file_cache(&self) {
++        self.draft_ckpt.release_file_cache();
++    }
++}
++
+ /// Shared, immutable DFlash2 / DFlash1 draft model bound to a target checkpoint's GPU context.
+ pub struct DFlash2 {
+     handle: NonNull<c_void>,
+diff --git a/src/qwen35.rs b/src/qwen35.rs
+index 1507214..b497cd6 100644
+--- a/src/qwen35.rs
++++ b/src/qwen35.rs
+@@ -51,7 +51,7 @@ struct Q35RunConfig {
+     conv_kernel: u32,
+     linear_sigmoid_gate: u32,
+     base_pos: u32,
+-    kv_fp16: u32,
++    kv_gate: u32,
+     eps: f32,
+     norm_offset: f32,
+     rope_theta: f32,
+@@ -513,7 +513,11 @@ impl GpuQwen35 {
+                 conv_kernel: self.conv_kernel as u32,
+                 linear_sigmoid_gate: u32::from(self.linear_sigmoid_gate),
+                 base_pos: slab_start as u32,
+-                kv_fp16: u32::from(c.kv_fp16()),
++                kv_gate: match c.kv_cache() {
++                    crate::KvCacheMode::Fp32 => 1,
++                    crate::KvCacheMode::Fp16 => 2,
++                    crate::KvCacheMode::Int8 => 3,
++                },
+                 eps: self.eps,
+                 norm_offset: self.norm_offset,
+                 rope_theta: self.rope_theta,
+@@ -829,8 +833,20 @@ impl GpuQwen35 {
+ 
+     /// Bytes per token row in a full-attention GQA KV buffer.
+     fn gqa_token_bytes(&self, c: &Checkpoint) -> Option<usize> {
+-        let elem = if c.kv_fp16() { 2 } else { 4 };
+-        2usize.checked_mul(self.nk)?.checked_mul(self.head_dim)?.checked_mul(elem)
++        match c.kv_cache() {
++            crate::KvCacheMode::Int8 => {
++                // Packed INT8 KV layout: K/V int8 bytes + per-head f16 scales, 16B aligned.
++                let raw = 2usize
++                    .checked_mul(self.nk)?
++                    .checked_mul(self.head_dim)?
++                    .checked_add(4usize.checked_mul(self.nk)?)?;
++                Some((raw + 15) & !15)
++            }
++            mode => {
++                let elem = if mode == crate::KvCacheMode::Fp16 { 2 } else { 4 };
++                2usize.checked_mul(self.nk)?.checked_mul(self.head_dim)?.checked_mul(elem)
++            }
++        }
+     }
+ }
+ 
+diff --git a/src/server.rs b/src/server.rs
+index 6d7c6f2..75dfda2 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -4025,9 +4025,38 @@ struct SharedState {
+     active_single_prefill: Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>,
+     /// True iff the listening socket is bound strictly to a loopback address (`127.0.0.1` / `::1`).
+     bound_loopback: bool,
++    /// Number of active normal (non-priority) inference requests.
++    normal_active: Mutex<usize>,
++    normal_cv: Condvar,
++}
++
++/// RAII guard for a normal-client slot. Priority clients skip this gate,
++/// leaving the reserved batch slots always available to the conductor.
++struct NormalSlot<'a>(&'a SharedState);
++
++impl Drop for NormalSlot<'_> {
++    fn drop(&mut self) {
++        if let Ok(mut active) = self.0.normal_active.lock() {
++            *active = active.saturating_sub(1);
++            self.0.normal_cv.notify_one();
++        }
++    }
+ }
+ 
+ impl SharedState {
++    /// Normal clients are serialized to a single active request so the
++    /// remaining `max_sequences - 1` batch slots are reserved for priority
++    /// requests (Trout's conductor/classifier).
++    fn acquire_normal_slot(&self) -> NormalSlot<'_> {
++        let limit = 1usize;
++        let mut active = self.normal_active.lock().unwrap_or_else(|e| e.into_inner());
++        while *active >= limit {
++            active = self.normal_cv.wait(active).unwrap_or_else(|e| e.into_inner());
++        }
++        *active += 1;
++        NormalSlot(self)
++    }
++
+     fn next_id(&self) -> u64 {
+         self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1
+     }
+@@ -4508,6 +4537,12 @@ impl Server {
+                 let mut prewarm_cursor = (0usize, 0usize);
+                 loop {
+                     let cmds = if sched.is_empty() && prewarm_planes.is_empty() {
++                        // Idle: packed weights live in Metal buffers; drop clean
++                        // mmap file-cache pages so they don't sit in Cached Files.
++                        model.release_file_cache();
++                        if let Some(d) = draft.as_ref() {
++                            d.release_file_cache();
++                        }
+                         q_thread.wait_and_drain()
+                     } else {
+                         q_thread.drain_nonblocking()
+@@ -4763,6 +4798,8 @@ impl Server {
+             kv_store,
+             active_single_prefill: shared_prefill_cancel,
+             bound_loopback: addr.ip().is_loopback(),
++            normal_active: Mutex::new(0),
++            normal_cv: Condvar::new(),
+         });
+ 
+         Ok(Self {
+@@ -4963,6 +5000,9 @@ struct HttpRequest {
+     method: String,
+     path: String,
+     body: Vec<u8>,
++    /// True when the client sent `X-Inferrax-Priority: high` (e.g. Trout's
++    /// conductor). Priority requests bypass the normal-client slot limit.
++    priority: bool,
+ }
+ 
+ enum HttpReadErr {
+@@ -5026,6 +5066,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
+     let mut content_length: Option<usize> = None;
+     let mut chunked = false;
+     let mut expect_continue = false;
++    let mut priority = false;
+ 
+     loop {
+         let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
+@@ -5071,6 +5112,12 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
+                         expect_continue = true;
+                     }
+                 }
++                "x-inferrax-priority" => {
++                    priority = matches!(
++                        val.to_ascii_lowercase().as_str(),
++                        "high" | "conductor" | "priority" | "1" | "true"
++                    );
++                }
+                 _ => {}
+             }
+         }
+@@ -5162,7 +5209,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
+         })?;
+     }
+ 
+-    Ok(HttpRequest { method, path, body })
++    Ok(HttpRequest { method, path, body, priority })
+ }
+ 
+ fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
+@@ -5557,15 +5604,19 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
+             write_json_response(&mut stream, 200, "OK", &model_card_json(&state, id));
+         }
+         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
++            let _slot = (!req.priority).then(|| state.acquire_normal_slot());
+             handle_openai_chat(&mut stream, &req.body, &state);
+         }
+         ("POST", "/v1/responses") | ("POST", "/responses") => {
++            let _slot = (!req.priority).then(|| state.acquire_normal_slot());
+             handle_openai_responses(&mut stream, &req.body, &state);
+         }
+         ("POST", "/v1/completions") | ("POST", "/completions") => {
++            let _slot = (!req.priority).then(|| state.acquire_normal_slot());
+             handle_openai_completions(&mut stream, &req.body, &state);
+         }
+         ("POST", "/v1/messages") | ("POST", "/messages") => {
++            let _slot = (!req.priority).then(|| state.acquire_normal_slot());
+             handle_anthropic_messages(&mut stream, &req.body, &state);
+         }
+         ("POST", "/v1/messages/count_tokens") | ("POST", "/messages/count_tokens") => {

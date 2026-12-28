@@ -59,6 +59,15 @@ type conductorTab struct {
 	forceVoice    bool
 	ticking       bool
 	helperBackend string
+	helperHotkey  string
+
+	// Global-hotkey dictation. While dictating, the sidecar owns the
+	// microphone and Trout must not pause the tab out from under it.
+	dictating       bool
+	listeningBefore bool
+	hotkeyLabel     string
+	hotkeyWarned    bool
+	restartHelper   bool
 }
 
 func newConductorTab(autoStart bool) *conductorTab {
@@ -106,11 +115,37 @@ func voiceAutoStart(cfg *Config) bool {
 	return cfg != nil && cfg.VoiceEnabled
 }
 
+// effectiveHotkey is the shortcut passed to the helper. The sidecar has the
+// same default, so an older config without the field keeps working.
+func effectiveHotkey(cfg *Config) string {
+	if cfg != nil {
+		if h := strings.TrimSpace(cfg.VoiceHotkey); h != "" {
+			return h
+		}
+	}
+	return defaultDictationHotkey
+}
+
+// dictationDisplay returns the pretty shortcut the helper registered, or ""
+// until it has told us. The raw spec ("ctrl+alt+space") is too wide for the UI.
+func (c *conductorTab) dictationDisplay() string {
+	if c == nil {
+		return ""
+	}
+	return c.hotkeyLabel
+}
+
 // ensureCmd connects to the sidecar, spawning it when allowed. force is used by
 // the r key so a text-only conductor can still reach the helper even when the
-// config toggle is off.
+// config toggle is off. When restartHelper is set the warm daemon is shut down
+// first, because backend, voice, and hotkey are all fixed at process start.
 func (c *conductorTab) ensureCmd(cfg *Config, force bool) tea.Cmd {
-	if c == nil || c.connecting || (c.client != nil && !force) {
+	if c == nil {
+		return nil
+	}
+	restartRequested := c.restartHelper
+	c.restartHelper = false
+	if c.connecting || (c.client != nil && !force) {
 		return nil
 	}
 	if cfg == nil {
@@ -136,7 +171,10 @@ func (c *conductorTab) ensureCmd(cfg *Config, force bool) tea.Cmd {
 	if voice == "" {
 		voice = defaultVoiceName(backend)
 	}
-	restart := force && c.helperBackend != "" && c.helperBackend != backend
+	hotkey := effectiveHotkey(cfg)
+	restart := needsHelperRestart(force, restartRequested, c.helperBackend, backend)
+	c.helperBackend = ""
+	c.helperHotkey = ""
 	c.cfg = cfg
 	c.socket = conductorSocket(cfg)
 	c.connecting = true
@@ -155,11 +193,23 @@ func (c *conductorTab) ensureCmd(cfg *Config, force bool) tea.Cmd {
 			BinaryPath: binary,
 			Backend:    backend,
 			Voice:      voice,
+			Hotkey:     hotkey,
 			Timeout:    10 * time.Second,
 			Restart:    restart,
 		})
 		return conductorConnectedMsg{client: client, err: err, backend: backend}
 	}
+}
+
+// needsHelperRestart decides whether the warm helper must be stopped before
+// reconnecting. An explicit request (the r key or a changed hotkey) always
+// restarts; otherwise only a changed TTS backend does, because backend, voice,
+// and shortcut are all fixed when the process starts.
+func needsHelperRestart(force, requested bool, helperBackend, backend string) bool {
+	if requested {
+		return true
+	}
+	return force && helperBackend != "" && helperBackend != backend
 }
 
 func waitConductorEventCmd(client *conductor.Client) tea.Cmd {
@@ -297,9 +347,80 @@ func (c *conductorTab) handleEvent(from *conductor.Client, ev conductor.Event) t
 			store = &Store{}
 		}
 		cmds = append(cmds, runConductorTurnCmd(cfg, store, c.conversation.Messages(), c.turn))
+	case conductor.EventDictate:
+		switch ev.State {
+		case "recording":
+			// A fresh dictation interrupts whatever the conductor was saying or
+			// still generating. The answer is spoken, so this is barge-in.
+			if c.speaking || c.running {
+				c.bargeIn()
+			}
+			c.dictating = true
+			c.listeningBefore = c.listening
+			c.partial = ""
+			c.level = 0
+			c.status = ""
+			c.state = "dictating"
+			c.listening = true
+			c.speakReplies = c.ttsReady
+		case "processing":
+			c.dictating = false
+			c.level = 0
+			c.state = "thinking"
+			c.status = "transcribing…"
+		default: // idle: the hotkey was pressed twice without any speech
+			c.dictating = false
+			c.level = 0
+			c.listening = c.listeningBefore
+			c.status = ""
+			switch {
+			case c.listening && c.live():
+				c.state = "listening"
+			case c.micReady:
+				c.state = "ready"
+			case c.live():
+				c.state = "ready"
+			default:
+				c.state = "text only"
+			}
+		}
+	case conductor.EventHotkey:
+		if ev.Text != "" {
+			c.helperHotkey = ev.Text
+		}
+		if strings.EqualFold(ev.Text, "off") {
+			// The helper was started with the shortcut disabled.
+			c.hotkeyLabel = ""
+		} else if ev.Message != "" {
+			c.hotkeyLabel = ev.Message
+		}
+		if ev.State == "unavailable" && !c.hotkeyWarned {
+			c.hotkeyWarned = true
+			c.entries = append(c.entries, conductorEntry{
+				kind: conductorSystem,
+				text: "The dictation shortcut is unavailable: " + ev.Message +
+					". Pick another under c → Dictation key.",
+				at: time.Now(),
+			})
+		}
 	case conductor.EventSpoken:
 		c.speaking = false
 		c.level = 0
+		// When the microphone is paused the helper does not send a
+		// "listening" status afterwards, so the view must leave "speaking"
+		// itself.
+		if !c.dictating && c.state == "speaking" {
+			switch {
+			case c.listening && c.micReady:
+				c.state = "listening"
+			case c.micReady:
+				c.state = "ready"
+			case c.live():
+				c.state = "ready"
+			default:
+				c.state = "text only"
+			}
+		}
 	case conductor.EventError:
 		c.err = ev.Message
 		c.state = "offline"
@@ -309,6 +430,7 @@ func (c *conductorTab) handleEvent(from *conductor.Client, ev conductor.Event) t
 		c.ttsReady = false
 		c.speakReplies = false
 		c.speaking = false
+		c.dictating = false
 		if c.client != nil {
 			_ = c.client.Close()
 			c.client = nil
@@ -447,6 +569,65 @@ func (c *conductorTab) handleSpeakResult(msg conductorSpeakMsg) {
 	}
 }
 
+// canSpeakFinishNotice reports whether a queued completion notice can be read
+// now. Notices wait while the conductor is thinking or already talking, and
+// while the voice helper is missing, so nothing is silently dropped.
+func (c *conductorTab) canSpeakFinishNotice() bool {
+	return c != nil && c.live() && c.ttsReady && !c.running && !c.speaking
+}
+
+// speakFinishNotices drains the completion queue into one short utterance.
+// It does not require the Conductor tab to be focused: a flag on the task is
+// an explicit request to hear the result, even while the user is elsewhere.
+func (c *conductorTab) speakFinishNotices(notices []FinishNotice) tea.Cmd {
+	if !c.canSpeakFinishNotice() || len(notices) == 0 {
+		return nil
+	}
+	var chunks []string
+	for _, notice := range notices {
+		text := strings.TrimSpace(notice.Message)
+		if text == "" {
+			continue
+		}
+		if spoken := conductor.Speakable(text); spoken != "" {
+			text = spoken
+		}
+		chunks = append(chunks, text)
+		c.entries = append(c.entries, conductorEntry{kind: conductorSystem, text: text, at: time.Now()})
+		c.conversation.Add("assistant", text)
+	}
+	if len(chunks) == 0 {
+		return nil
+	}
+
+	c.speaking = true
+	c.state = "speaking"
+	c.status = ""
+	client := c.client
+	voice := ""
+	if c.cfg != nil {
+		voice = strings.TrimSpace(c.cfg.VoiceName)
+	}
+	return func() tea.Msg {
+		for _, chunk := range chunks {
+			var err error
+			if voice != "" {
+				err = client.SpeakWithVoice(chunk, voice)
+			} else {
+				err = client.Speak(chunk)
+			}
+			if err != nil {
+				_ = client.EndSpeech()
+				return conductorSpeakMsg{err: err}
+			}
+		}
+		if err := client.EndSpeech(); err != nil {
+			return conductorSpeakMsg{err: err}
+		}
+		return conductorSpeakMsg{chunks: len(chunks)}
+	}
+}
+
 func (c *conductorTab) send(text string) tea.Cmd {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -475,6 +656,13 @@ func (c *conductorTab) send(text string) tea.Cmd {
 }
 
 func (c *conductorTab) toggleListening() tea.Cmd {
+	if c == nil {
+		return nil
+	}
+	if c.dictating {
+		// The hotkey is the microphone toggle while a dictation is running.
+		return nil
+	}
 	if c.client == nil {
 		return c.ensureCmd(c.cfg, true)
 	}
@@ -523,6 +711,11 @@ func (c *conductorTab) pauseCmd() tea.Cmd {
 	if c.client == nil {
 		return nil
 	}
+	if c.dictating {
+		// A hotkey dictation started in another app outranks the tab switch:
+		// keep capture and speaking alive until the answer is done.
+		return nil
+	}
 	c.listening = false
 	c.speaking = false
 	c.speakReplies = false
@@ -537,6 +730,9 @@ func (c *conductorTab) pauseCmd() tea.Cmd {
 // resumeCmd re-enables the microphone when the Conductor tab is reopened.
 func (c *conductorTab) resumeCmd() tea.Cmd {
 	if c.client == nil {
+		return nil
+	}
+	if c.dictating {
 		return nil
 	}
 	c.speakReplies = c.ttsReady
@@ -624,6 +820,8 @@ func runConductorTurnCmd(cfg *Config, store *Store, turns []conductor.Turn, turn
 		if fresh, err := loadStore(); err == nil {
 			store = fresh
 		}
+		// The Conductor tab can override the global model like any other tab.
+		cfg = configForTab(cfg, cfg.conductorTab())
 		tools := newConductorTools(cfg, store)
 		var messages []llmMessage
 		for _, t := range turns {
@@ -685,6 +883,7 @@ func buildConductorSystemPrompt(cfg *Config, store *Store) string {
 	b.WriteString("Do not read out long task lists. Summarise and, when there is one, state the concrete next action.\n\n")
 	b.WriteString("You can call tools to inspect and change Trout: list/read/create tasks, set status, stop a running agent, send a new instruction to a task's agent, tail an agent's latest output, approve or reject sandbox changes, send a pending email draft, check/create calendar events, and search the web. ")
 	b.WriteString("Only stop an agent, redirect an agent, approve changes, reject changes, or send an email when the user explicitly asks in this turn. ")
+	b.WriteString("When the user asks to be told when work finishes, pass notify_on_finish true on create_task or send_task_prompt; otherwise leave it off so routine completions stay silent. ")
 	b.WriteString("When the user asks what a coding agent is doing, use tail_task_output and summarise it; never read out shell commands or model reasoning. ")
 	b.WriteString("A coding request should become a coding task; do not claim you wrote code yourself.\n\n")
 	fmt.Fprintf(&b, "Local time: %s\n", time.Now().Format("Monday 2 January 2006, 15:04 MST"))
@@ -779,6 +978,11 @@ func (c *conductorTab) renderStatus(width int) string {
 	case c.state == "listening" || c.state == "ready":
 		dot = "●"
 		style = styleStatusDone
+	case c.dictating:
+		// Recording from the global hotkey: the TUI may not even be visible,
+		// but the tab should still read the same as the floating overlay.
+		dot = "◉"
+		style = styleStatusInProg
 	case c.state == "speaking":
 		dot = "◉"
 		style = styleStatusInProg
@@ -827,6 +1031,9 @@ func (c *conductorTab) renderInput(width int) string {
 	hint := "type a message"
 	if c.client != nil && c.listening {
 		hint = "speak, or press i to type"
+		if key := c.dictationDisplay(); key != "" {
+			hint = "hold " + key + " to dictate, or i to type"
+		}
 	}
 	return "  " + styleMuted.Render("› "+hint)
 }
@@ -876,12 +1083,18 @@ func (c *conductorTab) footerHints() []keyHint {
 	hints := []keyHint{
 		{key: "i", label: "type"},
 		{key: "v", label: "voice"},
-		{key: "s", label: "stop"},
-		{key: "r", label: "reconnect"},
-		{key: "tab", label: "tabs"},
-		{key: "c", label: "config"},
-		{key: "q", label: "quit"},
 	}
+	if key := c.dictationDisplay(); key != "" {
+		hints = append(hints, keyHint{key: key, label: "dictate", hot: true})
+	}
+	hints = append(hints,
+		keyHint{key: "s", label: "stop"},
+		keyHint{key: "r", label: "reconnect"},
+		keyHint{key: "tab", label: "tabs"},
+		keyHint{key: "T", label: "manage tabs"},
+		keyHint{key: "c", label: "config"},
+		keyHint{key: "q", label: "quit"},
+	)
 	return hints
 }
 

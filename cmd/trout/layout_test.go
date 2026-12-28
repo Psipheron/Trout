@@ -74,6 +74,7 @@ func TestScreensFitTerminal(t *testing.T) {
 
 func TestTabBarSpansScreenWidth(t *testing.T) {
 	m := newListModel(layoutStore())
+	m.tabs = defaultTabs()
 	for _, width := range []int{60, 80, 120} {
 		bar := m.renderTabs(width)
 		if got := lipgloss.Width(bar); got != width {

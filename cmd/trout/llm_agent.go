@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -189,13 +190,53 @@ func toolSchemasForCategory(category Category) []toolSchema {
 	return allowed
 }
 
+// toolSchemasForExecutor applies the tab's tool filter on top of the category
+// scope. Hiding a tool from the model is additive to the hard Dispatch check.
+func toolSchemasForExecutor(exec *Executor) []toolSchema {
+	category := exec.category
+	if category == "" {
+		category = CategoryPending
+	}
+	allowed := make([]toolSchema, 0, len(toolSchemas))
+	for _, s := range toolSchemas {
+		if !toolAllowedForCategory(category, s.Name) {
+			continue
+		}
+		if exec.toolFilter != nil && !exec.toolFilter[s.Name] {
+			continue
+		}
+		allowed = append(allowed, s)
+	}
+	return allowed
+}
+
 // ── system prompt ─────────────────────────────────────────────────────────────
 
 func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category Category, skills []skill) string {
+	return buildAgentSystemPromptForTab(cfg, task, workspace, category, skills, nil)
+}
+
+func buildAgentSystemPromptForTab(cfg *Config, task *Task, workspace string, category Category, skills []skill, tab *TabConfig) string {
 	var b strings.Builder
 	b.WriteString("You are a task agent. ")
 	fmt.Fprintf(&b, "Sandbox workspace: %s\n", workspace)
 	fmt.Fprintf(&b, "Task category: %s\n\n", categoryLabel(category))
+
+	if tab != nil && tab.RestrictTools {
+		b.WriteString("This tab restricts tool use. ")
+		var tools []string
+		for _, name := range tab.Tools {
+			if toolAllowedForCategory(category, name) {
+				tools = append(tools, name)
+			}
+		}
+		if len(tools) == 0 {
+			b.WriteString("No tools are enabled for this task's category; answer from the task and conversation without calling tools.\n\n")
+		} else {
+			sort.Strings(tools)
+			fmt.Fprintf(&b, "The only tools available are: %s. Do not attempt any other tool; out-of-scope calls are blocked.\n\n", strings.Join(tools, ", "))
+		}
+	}
 
 	switch category {
 	case CategoryEmail:
@@ -213,12 +254,20 @@ func buildAgentSystemPrompt(cfg *Config, task *Task, workspace string, category 
 	default:
 		b.WriteString("You are isolated in a sandbox. You may edit files and run commands freely here; nothing you change reaches the real workspace until the user approves the diff. ")
 		b.WriteString("Rules: gather info via tools before answering, don't guess. ")
-		b.WriteString("For code tasks, create_directory(\"projects/<name>\") then write files inside it. ")
+		if tabAllowsTool(tab, category, "create_directory") {
+			b.WriteString("For code tasks, create_directory(\"projects/<name>\") then write files inside it. ")
+		}
 		b.WriteString("Paths outside the workspace are blocked — adjust and continue. ")
-		b.WriteString("search_files locates file and directory names on the real computer. To work on a folder it finds, call import_folder with that path: the folder is staged under imported/<name> in the sandbox, where read_file, write_file, list_files, and run_command can use it. Approved changes are written back to the original folder.\n\n")
+		if tabAllowsTool(tab, category, "search_files") {
+			b.WriteString("search_files locates file and directory names on the real computer. ")
+		}
+		if tabAllowsTool(tab, category, "import_folder") {
+			b.WriteString("import_folder stages a real folder under imported/<name> in the sandbox, where the enabled file and shell tools can read and modify it; approved changes are written back. ")
+		}
+		b.WriteString("\n\n")
 	}
 
-	if len(skills) > 0 && toolAllowedForCategory(category, "run_skill") {
+	if len(skills) > 0 && tabAllowsTool(tab, category, "run_skill") {
 		fmt.Fprintf(&b, "**Skills** — reusable procedures installed in %s:\n", skillsDir())
 		for _, s := range skills {
 			fmt.Fprintf(&b, "- %s — %s", s.Name, s.Description)
@@ -310,9 +359,9 @@ func callLLMLoop(cfg *Config, task *Task, exec *Executor) (string, []string, err
 		return "", nil, fmt.Errorf("task must be classified before tools can run")
 	}
 	loop := toolLoop{
-		System:       buildAgentSystemPrompt(cfg, task, exec.workspace, exec.category, exec.promptSkills()),
+		System:       buildAgentSystemPromptForTab(cfg, task, exec.workspace, exec.category, exec.promptSkills(), exec.tab),
 		Messages:     buildMessages(task),
-		Tools:        toolSchemasForCategory(exec.category),
+		Tools:        toolSchemasForExecutor(exec),
 		Dispatch:     exec.Dispatch,
 		WrittenFiles: func() []string { return exec.written },
 	}
@@ -375,9 +424,9 @@ type claudeMsg struct {
 
 func claudeAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string, error) {
 	return runClaudeToolLoop(cfg, toolLoop{
-		System:       buildAgentSystemPrompt(cfg, task, exec.workspace, exec.category, exec.promptSkills()),
+		System:       buildAgentSystemPromptForTab(cfg, task, exec.workspace, exec.category, exec.promptSkills(), exec.tab),
 		Messages:     buildMessages(task),
-		Tools:        toolSchemasForCategory(exec.category),
+		Tools:        toolSchemasForExecutor(exec),
 		Dispatch:     exec.Dispatch,
 		WrittenFiles: func() []string { return exec.written },
 	})
@@ -520,9 +569,9 @@ type oaiToolCall struct {
 
 func openaiAgentLoop(cfg *Config, task *Task, exec *Executor) (string, []string, error) {
 	return runOpenAIToolLoop(cfg, toolLoop{
-		System:       buildAgentSystemPrompt(cfg, task, exec.workspace, exec.category, exec.promptSkills()),
+		System:       buildAgentSystemPromptForTab(cfg, task, exec.workspace, exec.category, exec.promptSkills(), exec.tab),
 		Messages:     buildMessages(task),
-		Tools:        toolSchemasForCategory(exec.category),
+		Tools:        toolSchemasForExecutor(exec),
 		Dispatch:     exec.Dispatch,
 		WrittenFiles: func() []string { return exec.written },
 	})

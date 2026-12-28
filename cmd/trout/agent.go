@@ -57,6 +57,7 @@ func processTask(cfg *Config, task *Task, store *Store) {
 		store.addComment(task.ID, "agent",
 			"*Waiting for you to approve or reject the pending changes before the next run.*",
 			nil, nil)
+		queueTaskFinishNotice(store, task.ID, finishApproval, "")
 		return
 	}
 
@@ -65,27 +66,35 @@ func processTask(cfg *Config, task *Task, store *Store) {
 	// A failed classification blocks the run: no tool may execute until the
 	// request has a resolved category.
 	if effectiveCategory(task) == CategoryPending {
-		category, projectPath, err := classifyTask(cfg, task)
+		result, err := classifyTask(configForTask(cfg, task), task)
 		if err != nil {
 			daemonLog("classify task %s: %v", task.ID, err)
 			store.addComment(task.ID, "agent",
 				fmt.Sprintf("*Could not classify this request, so no tools were run. Reply to retry classification.*\n\n`%s`", err),
 				nil, nil)
+			queueTaskFinishNotice(store, task.ID, finishFailed, "could not classify the request")
 			return
 		}
-		if fresh := store.setCategory(task.ID, category, projectPath); fresh != nil {
+		if fresh := store.setCategory(task.ID, result.Category, result.Path, result.URL); fresh != nil {
 			task = fresh
 		} else {
-			task.Category = category
-			task.ProjectPath = projectPath
+			task.Category = result.Category
+			task.ProjectPath = result.Path
+			task.ProjectURL = result.URL
 		}
 	}
 	if effectiveCategory(task) == CategoryPending {
 		store.addComment(task.ID, "agent",
 			"*This task still has no category; no tools were run. Reply to retry classification.*",
 			nil, nil)
+		queueTaskFinishNotice(store, task.ID, finishFailed, "the task still has no category")
 		return
 	}
+
+	// The tab the task was created in (or the built-in tab for its category)
+	// selects the tool subset and the model override for this run.
+	tab := cfg.tabForTask(task)
+	runCfg := configForTab(cfg, tab)
 
 	if effectiveCategory(task) == CategoryCoding {
 		if task.SmeltScreen != "" && screenSessionExists(task.SmeltScreen) {
@@ -95,6 +104,11 @@ func processTask(cfg *Config, task *Task, store *Store) {
 			return
 		}
 		delegateCodingTask(cfg, task, store)
+		if task.NotifyOnFinish {
+			if fresh := store.findTask(task.ID); fresh != nil && fresh.SmeltSessionID != "" {
+				go watchCodingTask(task.ID, fresh.SmeltSessionID, fresh.SmeltScreen, 0)
+			}
+		}
 		return
 	}
 
@@ -107,10 +121,11 @@ func processTask(cfg *Config, task *Task, store *Store) {
 	if err != nil {
 		store.addComment(task.ID, "agent",
 			fmt.Sprintf("*Could not set up sandbox: %s*", err), nil, nil)
+		queueTaskFinishNotice(store, task.ID, finishFailed, err.Error())
 		return
 	}
-	exec := newSandboxExecutor(sandbox, effectiveCategory(task))
-	exec.cfg = cfg
+	exec := newSandboxExecutorForTab(sandbox, effectiveCategory(task), &tab)
+	exec.cfg = runCfg
 
 	store.setProcessing(task.ID, true)
 	defer store.setProcessing(task.ID, false)
@@ -118,11 +133,12 @@ func processTask(cfg *Config, task *Task, store *Store) {
 		store.setActivity(task.ID, description)
 	}
 
-	raw, files, err := callLLMLoop(cfg, task, exec)
+	raw, files, err := callLLMLoop(runCfg, task, exec)
 	if err != nil {
 		sandbox.Discard()
 		store.addComment(task.ID, "agent",
 			fmt.Sprintf("*Agent error: %s*", err), nil, nil)
+		queueTaskFinishNotice(store, task.ID, finishFailed, err.Error())
 		return
 	}
 
@@ -137,7 +153,7 @@ func processTask(cfg *Config, task *Task, store *Store) {
 	// Email tasks always get a draft, even when the main response forgot the
 	// block or email mode is summary-only.
 	if effectiveCategory(task) == CategoryEmail && emailDraft == nil {
-		generated, genErr := generateRequiredEmailDraft(cfg, task)
+		generated, genErr := generateRequiredEmailDraft(runCfg, task)
 		if genErr != nil {
 			body += fmt.Sprintf("\n\n*Email task: could not generate the mandatory draft: %s*", genErr)
 		} else {
@@ -168,6 +184,17 @@ func processTask(cfg *Config, task *Task, store *Store) {
 
 	store.addCommentWithChanges(task.ID, "agent", body, files, emailDraft, changes)
 	store.markInProgress(task.ID)
+
+	switch {
+	case diffErr != nil:
+		queueTaskFinishNotice(store, task.ID, finishFailed, "could not collect the sandbox changes")
+	case changes != nil:
+		queueTaskFinishNotice(store, task.ID, finishApproval, "")
+	case emailDraft != nil && emailDraft.Status == "pending":
+		queueTaskFinishNotice(store, task.ID, finishApproval, "")
+	default:
+		queueTaskFinishNotice(store, task.ID, finishDone, "")
+	}
 
 	if cfg.NotifyWebhookURL != "" {
 		go func() {

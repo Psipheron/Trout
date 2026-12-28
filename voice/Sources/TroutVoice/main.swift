@@ -1,4 +1,6 @@
 import AVFoundation
+import AppKit
+import CAVExceptionGuard
 import Darwin
 import FluidAudio
 import Foundation
@@ -13,8 +15,15 @@ import Foundation
 //                {"type":"eou","text":"..."}
 //                {"type":"status","state":"listening","message":"..."}
 //                {"type":"ready","state":"listening","message":"..."}
+//                {"type":"dictate","state":"recording|processing|idle"}
+//                {"type":"hotkey","state":"ready","text":"f8","message":"F8"}
 //                {"type":"spoken"}
 //                {"type":"error","message":"..."}
+//
+// The global dictation hotkey lives here because a terminal UI cannot register
+// system-wide shortcuts or draw an always-on-top window. Holding it opens a
+// text-free waveform overlay and records; releasing it hides the overlay and
+// emits one "eou" so Trout answers by voice alone.
 //
 //   Go -> Swift  {"type":"speak","text":"..."}
 //                {"type":"speak_end"}
@@ -39,7 +48,11 @@ struct WireEvent: Codable {
     var state: String?
     var message: String?
     var rms: Float?
+    var low: Float?
+    var mid: Float?
+    var high: Float?
     var backend: String?
+    var caps: [String]?
 }
 
 struct Incoming: Decodable {
@@ -71,10 +84,19 @@ final class VoiceSocketServer: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var sources: [Int32: DispatchSourceRead] = [:]
     private var buffers: [Int32: Data] = [:]
+    private let clientsLock = NSLock()
+    private var clientCount = 0
 
     var onLine: ((String) -> Void)?
     var onClient: (() -> Void)?
     var onNoClients: (() -> Void)?
+
+    // Dictation is only useful while Trout is attached to answer it.
+    var hasClients: Bool {
+        clientsLock.lock()
+        defer { clientsLock.unlock() }
+        return clientCount > 0
+    }
 
     init(path: String) {
         self.path = path
@@ -167,6 +189,9 @@ final class VoiceSocketServer: @unchecked Sendable {
             source.setCancelHandler { close(fd) }
             source.resume()
             sources[fd] = source
+            clientsLock.lock()
+            clientCount += 1
+            clientsLock.unlock()
             vlog("trout connected")
             onClient?()
         }
@@ -194,6 +219,9 @@ final class VoiceSocketServer: @unchecked Sendable {
         sources[fd]?.cancel()
         sources.removeValue(forKey: fd)
         buffers.removeValue(forKey: fd)
+        clientsLock.lock()
+        clientCount = max(0, clientCount - 1)
+        clientsLock.unlock()
         vlog("trout disconnected")
         if sources.keys.allSatisfy({ $0 == listenFD }) {
             // No Trout attached: stop holding the microphone open.
@@ -238,6 +266,38 @@ final class VoiceService: @unchecked Sendable {
     private let levelLogLock = NSLock()
     private var levelLogged = false
 
+    // Metering for the floating waveform. The microphone and TTS output use
+    // separate analyzers because their taps run on different audio threads.
+    private let micAnalyzer = AudioWaveformAnalyzer(fftSize: 1024)
+    private let outputAnalyzer = AudioWaveformAnalyzer(fftSize: 1024)
+    private let meterLock = NSLock()
+    private var meterSpeaking = false
+
+    // The dictation hotkey is the only thing allowed to own the microphone
+    // while it records. Trout's tab switches still arrive over the socket; they
+    // are ignored mid-dictation so a pause cannot cut an answer short.
+    private enum DictationState { case idle, recording, stopping }
+    private let dictationLock = NSLock()
+    private var dictationState: DictationState = .idle
+    private var micBeforeDictation = false
+    private var hotkeySpec = ""
+    private var hotkeyLabel = ""
+    private var hotkeyAvailable = true
+    var overlay: DictationOverlayController?
+
+    // The ASR pump consumes one audio buffer at a time. These counters let the
+    // hotkey wait for the pump to catch up before it rebuilds or finalizes the
+    // recognizer, so no earlier audio leaks into the new dictation.
+    private let pumpLock = NSLock()
+    private var buffersYielded = 0
+    private var buffersProcessed = 0
+
+    // A re-arm runs in its own task after each end-of-utterance. The hotkey
+    // must let it finish before it resets or finalizes the recognizer, or a
+    // late re-arm could replay old audio into the next dictation.
+    private let rearmLock = NSLock()
+    private var pendingRearm: Task<Void, Never>?
+
     // Snapshot sent to a newly connected Trout so reconnects to a warm helper
     // immediately recover microphone/TTS state instead of waiting for a ready
     // event that already happened.
@@ -249,6 +309,11 @@ final class VoiceService: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var ttsFormat: AVAudioFormat?
+    // Set whenever this class starts the engine itself. The first player play
+    // after a start must wait for the engine to complete one IO cycle; see
+    // playPlayerIfNeeded. Only touched on audioQueue (except before the graph
+    // is handed to the audio queue in startAudioGraph).
+    private var enginePendingFirstCycle = false
     private var asrInput: AsyncStream<AVAudioPCMBuffer>.Continuation?
 
     private var speechQueue: [SpeechItem] = []
@@ -276,7 +341,11 @@ final class VoiceService: @unchecked Sendable {
     func start() throws {
         server.onLine = { [weak self] line in self?.handle(line: line) }
         server.onClient = { [weak self] in self?.sendSnapshot() }
-        server.onNoClients = { [weak self] in self?.setMicEnabled(false) }
+        server.onNoClients = { [weak self] in
+            // Trout is gone, so nobody can answer a dictation in progress.
+            self?.abortDictation()
+            self?.setMicEnabled(false)
+        }
         try server.start()
         Task { await self.bootstrap() }
     }
@@ -322,10 +391,12 @@ final class VoiceService: @unchecked Sendable {
             emitStatus("ready", "microphone permission denied — enable your terminal in System Settings → Privacy & Security → Microphone")
         }
 
-        emitStatus("loading", "loading \(backend) TTS…")
+        emitStatus("loading", backend == "kokoro" ? "loading Kokoro TTS + warming voices (one-time)…" : "loading \(backend) TTS…")
         do {
             if let kokoroTTS {
-                try await kokoroTTS.initialize()
+                // Load and run every decoder bucket now, rather than lazily on
+                // the first longer sentence (which caused 1-10 s mid-reply stalls).
+                try await kokoroTTS.initialize(prewarm: .all)
             } else if let pocketTTS {
                 try await pocketTTS.initialize()
             } else {
@@ -344,7 +415,7 @@ final class VoiceService: @unchecked Sendable {
             setStatus(loading: false, tts: false)
             vlog("\(backend) TTS unavailable: \(error)")
             emitStatus("listening", "voice output unavailable: \(error)")
-            emit(WireEvent(type: "ready", state: "input-only", message: "voice input ready, TTS unavailable", backend: backend))
+            emit(WireEvent(type: "ready", state: "input-only", message: "voice input ready, TTS unavailable", backend: backend, caps: ["bands", "dictate", "prewarm"]))
             return
         }
 
@@ -352,10 +423,10 @@ final class VoiceService: @unchecked Sendable {
         vlog("voice ready (microphone: \(micStarted))")
         if micStarted {
             emitStatus("listening", "microphone live")
-            emit(WireEvent(type: "ready", state: "listening", message: "voice ready", backend: backend))
+            emit(WireEvent(type: "ready", state: "listening", message: "voice ready", backend: backend, caps: ["bands", "dictate", "prewarm"]))
         } else {
             emitStatus("ready", "TTS ready, microphone unavailable")
-            emit(WireEvent(type: "ready", state: "ready", message: "voice output ready, microphone unavailable", backend: backend))
+            emit(WireEvent(type: "ready", state: "ready", message: "voice output ready, microphone unavailable", backend: backend, caps: ["bands", "dictate", "prewarm"]))
         }
     }
 
@@ -378,6 +449,7 @@ final class VoiceService: @unchecked Sendable {
     // "text-only" until the next model load.
     private func sendSnapshot() {
         let (loading, mic, tts) = statusSnapshot()
+        emitHotkeySnapshot()
         if loading {
             emitStatus("loading", "loading voice models…")
             return
@@ -386,13 +458,13 @@ final class VoiceService: @unchecked Sendable {
         case (true, true):
             let active = micIsEnabled()
             emitStatus(active ? "listening" : "paused", active ? "microphone live" : "microphone paused")
-            emit(WireEvent(type: "ready", state: active ? "listening" : "paused", message: active ? "voice ready" : "voice ready (mic paused)", backend: backend))
+            emit(WireEvent(type: "ready", state: active ? "listening" : "paused", message: active ? "voice ready" : "voice ready (mic paused)", backend: backend, caps: ["bands", "dictate", "prewarm"]))
         case (true, false):
             emitStatus("listening", "voice output unavailable")
-            emit(WireEvent(type: "ready", state: "input-only", message: "voice input ready, TTS unavailable", backend: backend))
+            emit(WireEvent(type: "ready", state: "input-only", message: "voice input ready, TTS unavailable", backend: backend, caps: ["bands", "dictate", "prewarm"]))
         case (false, true):
             emitStatus("ready", "microphone unavailable")
-            emit(WireEvent(type: "ready", state: "ready", message: "voice output ready, microphone unavailable", backend: backend))
+            emit(WireEvent(type: "ready", state: "ready", message: "voice output ready, microphone unavailable", backend: backend, caps: ["bands", "dictate", "prewarm"]))
         case (false, false):
             emitError("voice unavailable")
         }
@@ -418,6 +490,10 @@ final class VoiceService: @unchecked Sendable {
             stopSpeaking()
         case "listen":
             setMicEnabled(command.enabled ?? true)
+        case "dictate_start":
+            beginDictation()
+        case "dictate_end":
+            endDictation()
         case "ping":
             sendSnapshot()
         case "shutdown":
@@ -441,6 +517,21 @@ final class VoiceService: @unchecked Sendable {
     }
 
     private func handleEndOfUtterance(_ text: String) {
+        switch dictationStateSnapshot() {
+        case .recording:
+            // Push-to-talk: a pause inside one dictation is not the end of the
+            // turn. Re-arm so recognition continues, but keep the accumulated
+            // transcript for the hotkey's final finish().
+            trackRearm(Task { [asr] in
+                try? await asr.rearm(keepTranscript: true)
+            })
+            return
+        case .stopping:
+            // finish() owns the transcript now; the hotkey emits one eou.
+            return
+        case .idle:
+            break
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         stopSpeaking()
         if !trimmed.isEmpty {
@@ -449,6 +540,222 @@ final class VoiceService: @unchecked Sendable {
         Task { [asr] in
             try? await asr.rearm(keepTranscript: false)
         }
+    }
+
+    private func trackRearm(_ task: Task<Void, Never>) {
+        rearmLock.lock()
+        pendingRearm = task
+        rearmLock.unlock()
+    }
+
+    private func awaitPendingRearm() async {
+        if let task = takePendingRearm() {
+            _ = await task.value
+        }
+    }
+
+    private func takePendingRearm() -> Task<Void, Never>? {
+        rearmLock.lock()
+        defer { rearmLock.unlock() }
+        let task = pendingRearm
+        pendingRearm = nil
+        return task
+    }
+
+    // MARK: dictation hotkey
+
+    private func dictationStateSnapshot() -> DictationState {
+        dictationLock.lock()
+        defer { dictationLock.unlock() }
+        return dictationState
+    }
+
+    private func dictationActive() -> Bool {
+        dictationStateSnapshot() == .recording
+    }
+
+    /// Records the state of the dictation shortcut (registered, taken, or off)
+    /// so Trout can show it and so a reconnecting TUI learns the truth.
+    func noteHotkey(spec: String, label: String, available: Bool) {
+        dictationLock.lock()
+        hotkeySpec = spec
+        hotkeyLabel = label
+        hotkeyAvailable = available
+        dictationLock.unlock()
+        emitHotkeySnapshot()
+    }
+
+    private func emitHotkeySnapshot() {
+        dictationLock.lock()
+        let spec = hotkeySpec
+        let label = hotkeyLabel
+        let available = hotkeyAvailable
+        dictationLock.unlock()
+        guard !spec.isEmpty else { return }
+        if available {
+            emit(WireEvent(type: "hotkey", text: spec, state: "ready", message: label))
+        } else {
+            emit(WireEvent(
+                type: "hotkey",
+                text: spec,
+                state: "unavailable",
+                message: "\(label) is already used by another app"
+            ))
+        }
+    }
+
+    /// Hold-to-talk, called on the main thread by the global hotkey. The key
+    /// going down starts capture and shows the overlay; letting it up hides
+    /// the overlay instantly and sends the transcript on for a voice-only
+    /// answer. A press that cannot start (no Trout, mic not ready) makes the
+    /// matching release a no-op.
+    func startDictation() {
+        beginDictation()
+    }
+
+    func releaseDictation() {
+        endDictation()
+    }
+
+    private func beginDictation() {
+        let (loading, micReady, _) = statusSnapshot()
+        guard micReady else {
+            vlog("dictation ignored: microphone unavailable")
+            if loading {
+                emitStatus("loading", "voice models are still loading; dictation starts when ready")
+            }
+            return
+        }
+        guard server.hasClients else {
+            vlog("dictation ignored: Trout is not connected")
+            return
+        }
+
+        dictationLock.lock()
+        guard dictationState == .idle else {
+            dictationLock.unlock()
+            return
+        }
+        dictationState = .recording
+        micBeforeDictation = micIsEnabled()
+        dictationLock.unlock()
+
+        // Pause capture while the recognizer is rebuilt, and cut any answer
+        // that is playing so the hotkey works mid-reply too.
+        setCapture(false)
+        stopSpeaking()
+        overlay?.show()
+        emit(WireEvent(type: "dictate", state: "recording"))
+
+        Task { [weak self] in
+            guard let self else { return }
+            await self.drainASR()
+            await self.awaitPendingRearm()
+            await self.asr.reset()
+            guard self.dictationActive() else { return }
+            self.setCapture(true)
+        }
+    }
+
+    private func endDictation() {
+        dictationLock.lock()
+        guard dictationState == .recording else {
+            dictationLock.unlock()
+            return
+        }
+        dictationState = .stopping
+        let restoreMic = micBeforeDictation
+        dictationLock.unlock()
+
+        // Keep the pill on screen with its quiet idle wave while the conductor
+        // transcribes and thinks; the TTS output meter takes over when the
+        // answer starts to speak, and the pill hides when that audio drains.
+        overlay?.thinking()
+        emit(WireEvent(type: "dictate", state: "processing"))
+        setCapture(false)
+
+        Task { [weak self] in
+            guard let self else { return }
+            await self.drainASR()
+            await self.awaitPendingRearm()
+            var transcript = ""
+            do {
+                transcript = try await self.asr.finish()
+            } catch {
+                vlog("dictation finalize failed: \(error)")
+            }
+            await self.asr.reset()
+            self.setDictationState(.idle)
+
+            // Put the microphone back the way Trout left it before dictation.
+            self.setCapture(restoreMic)
+
+            let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty {
+                self.overlay?.hide()
+                self.emit(WireEvent(type: "dictate", state: "idle"))
+            } else {
+                self.emit(WireEvent(type: "eou", text: text))
+            }
+        }
+    }
+
+    /// Cancels a dictation when the TUI disconnects, without telling anybody.
+    private func abortDictation() {
+        dictationLock.lock()
+        guard dictationState == .recording else {
+            dictationLock.unlock()
+            return
+        }
+        dictationState = .stopping
+        micBeforeDictation = false
+        dictationLock.unlock()
+
+        overlay?.hide()
+        setCapture(false)
+        Task { [weak self] in
+            guard let self else { return }
+            await self.drainASR()
+            await self.asr.reset()
+            self.setDictationState(.idle)
+        }
+    }
+
+    private func setDictationState(_ state: DictationState) {
+        dictationLock.lock()
+        dictationState = state
+        dictationLock.unlock()
+    }
+
+    /// Waits for the ASR pump to consume every buffer the tap already yielded.
+    /// The microphone is paused before this is called, so the target cannot
+    /// move while we wait.
+    private func drainASR() async {
+        let deadline = Date().addingTimeInterval(0.5)
+        while Date() < deadline {
+            let (yielded, processed) = pumpSnapshot()
+            if processed >= yielded { return }
+            try? await Task.sleep(nanoseconds: 8_000_000)
+        }
+        vlog("asr drain timed out; finalizing with buffered audio")
+    }
+
+    private func pumpSnapshot() -> (yielded: Int, processed: Int) {
+        pumpLock.lock()
+        defer { pumpLock.unlock() }
+        return (buffersYielded, buffersProcessed)
+    }
+
+    private func noteBufferProcessed() {
+        pumpLock.lock()
+        buffersProcessed += 1
+        pumpLock.unlock()
+    }
+
+    private func noteBufferYielded() {
+        pumpLock.lock()
+        buffersYielded += 1
+        pumpLock.unlock()
     }
 
     // MARK: microphone
@@ -460,6 +767,23 @@ final class VoiceService: @unchecked Sendable {
     }
 
     private func setMicEnabled(_ enabled: Bool) {
+        if dictationActive() {
+            // The hotkey owns capture from the moment it starts recording until
+            // it stops; a tab switch must not cut a dictation short.
+            return
+        }
+        setCapture(enabled)
+        if enabled {
+            emitStatus("listening", "microphone live")
+        } else {
+            emitStatus("paused", "microphone paused")
+        }
+    }
+
+    // setCapture flips the microphone without announcing it. The dictation
+    // flow uses it so its own "dictate" events, not a paused/listening status,
+    // describe what the user is seeing.
+    private func setCapture(_ enabled: Bool) {
         micLock.lock()
         micEnabled = enabled
         micLock.unlock()
@@ -468,19 +792,19 @@ final class VoiceService: @unchecked Sendable {
             audioQueue.async { [self] in
                 engine?.pause()
             }
-            emitStatus("paused", "microphone paused")
         } else {
             audioQueue.async { [self] in
                 if let engine, !engine.isRunning {
                     do {
                         try engine.start()
+                        enginePendingFirstCycle = true
                     } catch {
                         vlog("microphone resume failed: \(error)")
+                        return
                     }
                 }
-                player?.play()
+                playPlayerIfNeeded()
             }
-            emitStatus("listening", "microphone live")
         }
     }
 
@@ -510,9 +834,11 @@ final class VoiceService: @unchecked Sendable {
             bufferingPolicy: .bufferingNewest(64)
         )
         asrInput = continuation
-        Task { [asr] in
+        Task { [weak self] in
             for await buffer in stream {
-                _ = try? await asr.process(audioBuffer: buffer)
+                guard let self else { return }
+                _ = try? await self.asr.process(audioBuffer: buffer)
+                self.noteBufferProcessed()
             }
         }
 
@@ -520,13 +846,31 @@ final class VoiceService: @unchecked Sendable {
             guard let self, self.micIsEnabled() else { return }
             self.emitLevel(buffer)
             guard let copy = Self.copy(buffer) else { return }
-            self.asrInput?.yield(copy)
+            guard let input = self.asrInput else { return }
+            // Count before yielding so drainASR cannot observe an equal
+            // completed count while this buffer is still on its way to the
+            // recognizer.
+            self.noteBufferYielded()
+            input.yield(copy)
+        }
+
+        // TTS output meter: the main mixer sees exactly what the player renders,
+        // so the floating waveform follows the spoken audio in real time. The
+        // microphone tap covers dictation; this tap is skipped unless speech is
+        // active so silence does not fight the mic meter.
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1_024, format: nil) { [weak self] buffer, _ in
+            guard let self, self.meterSpeakingSnapshot() else { return }
+            let levels = self.outputAnalyzer.analyze(buffer, sampleRate: buffer.format.sampleRate)
+            self.emit(WireEvent(type: "level", rms: levels.rms, low: levels.low, mid: levels.mid, high: levels.high))
+            if self.overlay?.isVisible == true {
+                self.overlay?.push(levels: levels)
+            }
         }
 
         engine.prepare()
         try engine.start()
         if micIsEnabled() {
-            player.play()
+            enginePendingFirstCycle = true
         } else {
             engine.pause()
         }
@@ -535,27 +879,103 @@ final class VoiceService: @unchecked Sendable {
         self.player = player
         self.ttsFormat = format
         vlog("audio engine started at \(inputFormat.sampleRate) Hz input (mic enabled: \(micIsEnabled()))")
+        if micIsEnabled() {
+            playPlayerIfNeeded()
+        }
     }
 
-    // emitLevel drives the small waveform in the Conductor status line. One
-    // event per tap buffer is roughly 20 Hz at 48 kHz, cheap and smooth enough.
-    private func emitLevel(_ buffer: AVAudioPCMBuffer) {
-        guard let channel = buffer.floatChannelData?[0] else { return }
-        let frames = Int(buffer.frameLength)
-        guard frames > 0 else { return }
-        var sum: Float = 0
-        for i in 0..<frames {
-            let sample = channel[i]
-            sum += sample * sample
+    /// Starts the player safely. AVAudioPlayerNode.play() raises an
+    /// NSException ("player did not see an IO cycle") when the node's IO state
+    /// is out of sync — most often after the engine has been paused and
+    /// restarted several times. Swift cannot catch that exception, so the call
+    /// goes through trout_player_play_safely (@try/@catch shim) and failures
+    /// are retried instead of killing the daemon. Also avoids playing against
+    /// a stopped engine and waits one dispatch tick after a fresh start so the
+    /// first IO cycle completes.
+    /// Callable from any thread; the work is scheduled on audioQueue.
+    private func playPlayerIfNeeded() {
+        audioQueue.async { [weak self] in
+            guard let self, let engine = self.engine, let player = self.player else { return }
+            if engine.isRunning && !self.enginePendingFirstCycle {
+                if !player.isPlaying {
+                    self.startPlayer(player, attempt: 0)
+                }
+                return
+            }
+            if !engine.isRunning {
+                do {
+                    try engine.start()
+                } catch {
+                    vlog("audio engine start failed: \(error)")
+                    return
+                }
+                self.enginePendingFirstCycle = true
+            }
+            // Defer one tick: the engine's IO thread needs to render at least
+            // one cycle before the player may start.
+            audioQueue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                guard let self, let engine = self.engine, let player = self.player else { return }
+                guard engine.isRunning, !player.isPlaying else { return }
+                self.enginePendingFirstCycle = false
+                self.startPlayer(player, attempt: 0)
+            }
         }
-        let rms = sqrt(sum / Float(frames))
+    }
+
+    /// Start the player with exception-safe retries. A wedged node graph
+    /// (repeated engine pause/start cycles) can make play() throw even while
+    /// the engine reports running; a full engine stop/start resets the node
+    /// graph's IO state, so the second failure triggers one restart.
+    /// Must run on audioQueue.
+    private func startPlayer(_ player: AVAudioPlayerNode, attempt: Int) {
+        var reason: UnsafeMutablePointer<CChar>?
+        let ok = trout_player_play_safely(player, &reason) != 0
+        if let reason {
+            vlog("player.play refused (\(String(cString: reason))); attempt \(attempt)")
+            free(reason)
+        }
+        if ok {
+            return
+        }
+        guard attempt < 3 else {
+            emitError("voice output could not start; restart the voice helper to reset audio")
+            return
+        }
+        audioQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, let engine = self.engine, let player = self.player else { return }
+            guard engine.isRunning, !player.isPlaying else { return }
+            if attempt >= 1 {
+                // The node graph is wedged: a full stop/start resets it.
+                engine.stop()
+                do {
+                    try engine.start()
+                } catch {
+                    vlog("audio engine restart failed: \(error)")
+                    return
+                }
+            }
+            self.startPlayer(player, attempt: attempt + 1)
+        }
+    }
+
+    // emitLevel drives the small waveform in the Conductor status line and the
+    // floating overlay. One event per tap buffer is roughly 20 Hz at 48 kHz,
+    // cheap and smooth enough; the overlay's 60 fps timer interpolates between
+    // frames.
+    private func emitLevel(_ buffer: AVAudioPCMBuffer) {
+        let levels = micAnalyzer.analyze(buffer, sampleRate: buffer.format.sampleRate)
         levelLogLock.lock()
         if !levelLogged {
             levelLogged = true
-            vlog(String(format: "microphone levels active (first rms %.4f)", rms))
+            vlog(String(format: "microphone levels active (first rms %.4f)", levels.rawRMS))
         }
         levelLogLock.unlock()
-        emit(WireEvent(type: "level", rms: min(1, rms * 6)))
+        emit(WireEvent(type: "level", rms: levels.rms, low: levels.low, mid: levels.mid, high: levels.high))
+        // The floating overlay lives here, in the audio tap, because Trout's
+        // TUI may not be the frontmost window while the user dictates.
+        if dictationActive() {
+            overlay?.push(levels: levels)
+        }
     }
 
     private static func ensureMicrophonePermission() async -> Bool {
@@ -597,7 +1017,20 @@ final class VoiceService: @unchecked Sendable {
     // MARK: speech queue
 
     private func enqueueSpeech(_ text: String, voice: String?) {
+        setMeterSpeaking(true)
+        overlay?.beginSpeech()
         audioQueue.async {
+            // Capture pauses the whole AVAudioEngine to release the microphone,
+            // but the player shares that engine. A reply dictated from another
+            // app therefore has to wake the output side again or it is silent.
+            if let engine = self.engine, !engine.isRunning {
+                do {
+                    try engine.start()
+                    self.enginePendingFirstCycle = true
+                } catch {
+                    vlog("playback engine start failed: \(error)")
+                }
+            }
             if !self.isSpeaking {
                 self.isSpeaking = true
                 self.emitStatus("speaking", "speaking")
@@ -642,40 +1075,12 @@ final class VoiceService: @unchecked Sendable {
             }
 
             do {
-                var firstAudio = true
-                if let kokoroTTS {
-                    let kokoroVoice = item.voice.flatMap { $0.isEmpty ? nil : $0 }
-                    let stream = kokoroTTS.synthesizeStreaming(text: item.text, voice: kokoroVoice)
-                    for try await result in stream {
-                        if Task.isCancelled { return }
-                        if audioQueue.sync(execute: { generation != self.speechGeneration }) {
-                            return
-                        }
-                        if firstAudio && !result.samples.isEmpty {
-                            firstAudio = false
-                            vlog(String(format: "first audio after %.0f ms (%@, %d chars)",
-                                Date().timeIntervalSince(item.queuedAt) * 1000, backend, item.text.count))
-                        }
-                        schedule(result.samples, generation: generation)
-                    }
-                } else if let pocketTTS {
-                    let stream = try await pocketTTS.synthesizeStreaming(text: item.text, voice: item.voice)
-                    for try await frame in stream {
-                        if Task.isCancelled { return }
-                        if audioQueue.sync(execute: { generation != self.speechGeneration }) {
-                            return
-                        }
-                        if firstAudio && !frame.samples.isEmpty {
-                            firstAudio = false
-                            vlog(String(format: "first audio after %.0f ms (%@, %d chars)",
-                                Date().timeIntervalSince(item.queuedAt) * 1000, backend, item.text.count))
-                        }
-                        schedule(frame.samples, generation: generation)
-                    }
-                }
+                try await speak(item, generation: generation)
+            } catch is CancellationError {
+                return
             } catch {
                 setStatus(tts: false)
-                emit(WireEvent(type: "ready", state: "input-only", message: "voice output unavailable"))
+                emit(WireEvent(type: "ready", state: "input-only", message: "voice output unavailable", caps: ["bands", "dictate", "prewarm"]))
                 emitStatus("listening", "speech failed: \(error)")
             }
         }
@@ -684,6 +1089,78 @@ final class VoiceService: @unchecked Sendable {
             guard generation == self.speechGeneration else { return }
             self.speechWorker = nil
             self.maybeFinishLocked(generation: generation)
+        }
+    }
+
+    /// Synthesize one queued utterance. Both backends expose a streaming
+    /// synthesis that yields audio as it is decoded; scheduling each chunk
+    /// immediately lets playback start before the utterance is finished.
+    /// If the stream fails or yields nothing before any audio is scheduled,
+    /// fall back to the backend's one-shot synthesis. Once playback has
+    /// started, a stream error is reported rather than replaying the text
+    /// from the beginning.
+    private func speak(_ item: SpeechItem, generation: Int) async throws {
+        // Escape hatch for comparing playback and for environments where the
+        // streaming decoders are unavailable.
+        if ProcessInfo.processInfo.environment["TROUT_VOICE_NO_STREAM"] == "1" {
+            try await speakOneShot(item, generation: generation)
+            return
+        }
+        var delivered = false
+        do {
+            if let kokoroTTS {
+                let voice = item.voice.flatMap { $0.isEmpty ? nil : $0 }
+                for try await result in kokoroTTS.synthesizeStreaming(text: item.text, voice: voice) {
+                    if Task.isCancelled { throw CancellationError() }
+                    if audioQueue.sync(execute: { generation != self.speechGeneration }) { return }
+                    delivered = deliver(result.samples, item: item, generation: generation, delivered: delivered)
+                }
+            } else if let pocketTTS {
+                let stream = try await pocketTTS.synthesizeStreaming(text: item.text, voice: item.voice)
+                for try await frame in stream {
+                    if Task.isCancelled { throw CancellationError() }
+                    if audioQueue.sync(execute: { generation != self.speechGeneration }) { return }
+                    delivered = deliver(frame.samples, item: item, generation: generation, delivered: delivered)
+                }
+            }
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            if delivered { throw error }
+            vlog("streaming synthesis failed before audio; falling back to one-shot: \(error)")
+            try await speakOneShot(item, generation: generation)
+            return
+        }
+
+        // A backend may expose streaming but return no audio (for example when
+        // its stream is a stub). Fall back to the one-shot path so the reply is
+        // not silently dropped.
+        if !delivered {
+            try await speakOneShot(item, generation: generation)
+        }
+    }
+
+    /// Schedules one decoded chunk. Empty chunks are ignored and the first
+    /// non-empty chunk logs the latency. Buffers are scheduled in order on the
+    /// audio queue, which keeps chunk boundaries gapless.
+    private func deliver(_ samples: [Float], item: SpeechItem, generation: Int, delivered: Bool) -> Bool {
+        guard !samples.isEmpty else { return delivered }
+        if !delivered {
+            vlog(String(format: "first audio after %.0f ms (%@, %d chars)",
+                Date().timeIntervalSince(item.queuedAt) * 1000, backend, item.text.count))
+        }
+        schedule(samples, generation: generation)
+        return true
+    }
+
+    /// Non-streaming synthesis used when streaming cannot deliver audio.
+    private func speakOneShot(_ item: SpeechItem, generation: Int) async throws {
+        if let kokoroTTS {
+            let voice = item.voice.flatMap { $0.isEmpty ? nil : $0 }
+            let result = try await kokoroTTS.synthesizeDetailed(text: item.text, voice: voice)
+            schedule(result.samples, generation: generation)
+        } else if let pocketTTS {
+            let result = try await pocketTTS.synthesizeDetailed(text: item.text, voice: item.voice)
+            schedule(result.samples, generation: generation)
         }
     }
 
@@ -712,9 +1189,7 @@ final class VoiceService: @unchecked Sendable {
                     self.maybeFinishLocked(generation: generation)
                 }
             })
-            if !player.isPlaying {
-                player.play()
-            }
+            self.playPlayerIfNeeded()
         }
     }
 
@@ -727,8 +1202,18 @@ final class VoiceService: @unchecked Sendable {
             isSpeaking
         else { return }
         isSpeaking = false
+        setMeterSpeaking(false)
+        if !dictationActive() {
+            overlay?.endSpeech()
+        }
         emit(WireEvent(type: "spoken"))
-        emitStatus("listening", "microphone live")
+        if micIsEnabled() {
+            emitStatus("listening", "microphone live")
+        } else {
+            // Nobody needs the microphone now that the reply has drained, so
+            // release it again. The next speak starts the engine once more.
+            engine?.pause()
+        }
     }
 
     private func stopSpeaking() {
@@ -747,11 +1232,30 @@ final class VoiceService: @unchecked Sendable {
                     self.emitStatus("listening", "microphone live")
                 }
             }
+            if !self.micIsEnabled() {
+                self.engine?.pause()
+            }
+            self.setMeterSpeaking(false)
+            if !self.dictationActive() {
+                self.overlay?.hide()
+            }
         }
     }
 
     private func isSpeakingSnapshot() -> Bool {
         audioQueue.sync { isSpeaking }
+    }
+
+    private func setMeterSpeaking(_ value: Bool) {
+        meterLock.lock()
+        meterSpeaking = value
+        meterLock.unlock()
+    }
+
+    private func meterSpeakingSnapshot() -> Bool {
+        meterLock.lock()
+        defer { meterLock.unlock() }
+        return meterSpeaking
     }
 
     // MARK: events
@@ -785,6 +1289,7 @@ var synthText: String?
 var synthOut: String?
 var backendName = "kokoro"
 var placement: PocketTtsModelPlacement = .ane
+var hotkeySetting = "f8"
 
 var arguments = Array(CommandLine.arguments.dropFirst())
 var index = 0
@@ -805,6 +1310,9 @@ while index < arguments.count {
     case "--backend":
         index += 1
         if index < arguments.count { backendName = arguments[index].lowercased() }
+    case "--hotkey":
+        index += 1
+        if index < arguments.count { hotkeySetting = arguments[index].trimmingCharacters(in: .whitespaces) }
     case "--placement":
         index += 1
         if index < arguments.count {
@@ -817,6 +1325,7 @@ while index < arguments.count {
     case "--help", "-h":
         print("""
         usage: trout-voice [--socket PATH] [--voice NAME] [--placement ane|gpu|ane-state]
+               trout-voice [--backend pocket|kokoro] [--hotkey f8|ctrl+alt+space|off]
                trout-voice --synth "text" --out file.wav [--backend pocket|kokoro] [--voice NAME] [--placement ...]
         """)
         exit(0)
@@ -869,4 +1378,37 @@ do {
 }
 
 vlog("trout-voice started (backend: \(backendName), voice: \(voiceName))")
-dispatchMain()
+
+// The dictation hotkey and its floating overlay need an AppKit run loop. With
+// --hotkey off the helper stays a pure audio daemon and keeps the old dispatch
+// loop; the Conductor tab still works exactly as before.
+let hotkeySpec = hotkeySetting.lowercased() == "off" ? nil : HotkeySpec.parse(hotkeySetting)
+if let hotkeySpec {
+    let app = NSApplication.shared
+    _ = app.setActivationPolicy(.accessory)
+
+    let overlay = DictationOverlayController()
+    service.overlay = overlay
+
+    let hotkey = GlobalHotkey()
+    let registered = hotkey.register(
+        hotkeySpec,
+        onPress: { service.startDictation() },
+        onRelease: { service.releaseDictation() }
+    )
+    if registered {
+        vlog("dictation hotkey: \(hotkeySpec.label)")
+    } else {
+        vlog("dictation hotkey \(hotkeySpec.label) is already used by another app")
+    }
+    service.noteHotkey(spec: hotkeySetting, label: hotkeySpec.label, available: registered)
+    app.run()
+} else {
+    if hotkeySetting.lowercased() != "off" {
+        vlog("dictation hotkey \(hotkeySetting) is not a valid shortcut; expected e.g. f8 or ctrl+alt+space")
+    }
+    // Tell Trout the shortcut is intentionally off so its config screen can
+    // show that, and so it does not keep restarting the helper.
+    service.noteHotkey(spec: "off", label: "", available: true)
+    dispatchMain()
+}

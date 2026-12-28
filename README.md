@@ -4,11 +4,22 @@ A terminal task manager with an AI agent backend. Create tasks, chat with an AI 
 
 ![Go](https://img.shields.io/badge/Go-1.21+-00ADD8?logo=go)
 
+> **Native Swift port (macOS):** a professional AppKit rewrite lives in
+> [`cmd/trout-swift/`](cmd/trout-swift/README.md). It shares the same
+> `~/.task-agent` data, uses a light white/grey/accent palette, renders the
+> trout-voice plasma waveform as a full-width bottom dock while dictating or
+> speaking, uses a radial plasma animation for running agents, includes a
+> rounded in-app terminal, and delegates coding tasks to OpenCode with its
+> JSON event stream translated into a native timeline instead of smelt. Build
+> with `cd cmd/trout-swift && ./build-app.sh` to produce `dist/Trout.app`.
+
 ## Features
 
 - **Task list** — add, delete, cycle status (todo → in progress → done)
 - **Category tabs** — Email, Coding, Calendar, Other, and Conductor; every task is classified before tools can run
+- **Custom tabs** — add your own tabs with a category filter, a per-tab tool set, and a model override
 - **Voice conductor** — talk to Trout in the Conductor tab; a local Swift/FluidAudio helper does on-device Parakeet ASR and Kokoro/PocketTTS while the Go conductor runs the conversation and Trout actions
+- **Global dictation hotkey** — hold **F8** in any app to open a floating white pill with a live purple/blue waveform and record; release to send, watch it idle while the conductor thinks, then follow the spoken answer
 - **Chat threads** — each task has a comment thread; reply to the agent and it responds
 - **Unread dot** — `●` indicator on tasks with new agent responses
 - **Scoped agents** — email agents can draft replies and use calendar tools; calendar agents can only use calendar tools
@@ -52,11 +63,14 @@ Optional runtime dependencies:
 
 | Key | Action |
 |-----|--------|
-| `1`-`5` | Switch tab: Email, Coding, Calendar, Other, Conductor |
+| `1`-`9` | Switch tab (built-in or custom) |
 | `tab` / `shift+tab` | Next / previous tab |
-| `n` | New task |
+| `T` | Manage tabs: add, rename, delete, and set per-tab tools/models |
+| `n` | New task in the active tab |
 | `enter` | Open task thread; on Coding, attach to the live smelt screen |
 | `s` | Cycle task status |
+| `t` | Edit task tags |
+| `/` | Filter tasks |
 | `d` | Delete task |
 | `R` | Reload tasks from disk |
 | `K` | Browse installed qmd skills |
@@ -90,14 +104,33 @@ Optional runtime dependencies:
 | Key | Action |
 |-----|--------|
 | `v` | Start the voice helper or toggle the microphone |
+| hold `F8` | Dictate from any app; release to send; hold again during an answer to interrupt |
 | `i` | Focus the text fallback; `enter` sends, `esc` cancels |
 | `s` | Stop speaking (barge-in) |
-| `r` | Reconnect the voice helper (spawns it if needed) |
-| `tab` / `1`-`5` | Switch tabs (leaving the tab pauses the microphone) |
+| `r` | Restart the voice helper and reconnect (spawns it if needed) |
+| `tab` / `1`-`9` | Switch tabs (leaving the tab pauses the microphone) |
+| `T` | Manage tabs and per-tab tools/models |
 | `c` | Voice and provider settings |
 | `q` | Quit |
 
 `./trout --voice` (or `--conductor`) opens Trout directly on the Conductor tab and starts the helper.
+
+The dictation shortcut is system-wide, so it works with Trout in the
+background and another app in front. **Hold F8** and a small always-on-top
+white pill appears with a purple/blue audio-reactive waveform: loud speech
+spreads the wave and silence lets it settle. **Release F8** to send; the pill
+switches to a quiet idle cosine wave while the conductor thinks, then reacts to
+the spoken answer and disappears when the turn ends. No text is drawn on
+screen. Holding F8 again while it is speaking interrupts the answer and starts
+a new hold.
+
+Change it under **Dictation key** in the config screen (default `f8`, `off`
+disables it); press `r` on the Conductor tab to apply a new key immediately.
+Any of `f1`–`f20` can be used bare, or combine letters/space with a modifier
+(`ctrl+alt+space`, `cmd+shift+d`, …). If your keyboard's top row is set to
+media keys, either enable **System Settings → Keyboard → Keyboard Shortcuts →
+Function Keys → Use F1, F2, etc. keys as standard function keys**, or pick a
+modifier combination instead.
 
 ### Config (`c` from task list)
 
@@ -110,6 +143,7 @@ Optional runtime dependencies:
 - **Local URL** — base URL for local models (default `http://localhost:11434`)
 - **Email** — mode, provider (SMTP or Gmail OAuth), and credentials
 - **Voice** — enable the Conductor voice helper; choose Kokoro or PocketTTS, set the voice name, helper binary, and socket path
+- **Dictation key** — system-wide shortcut that opens the floating dictation overlay (default `f8`, `off` disables; bare `f1`–`f20` or a modifier combination)
 
 ### Daemon
 
@@ -198,13 +232,28 @@ gh issue list --limit 20
 - Only fenced blocks marked ```` ```{sh} ```` or ```` ```{bash} ```` are executable. A plain ```` ```sh ```` fence stays in the prose, so a skill can document its own syntax.
 - Skills run with the same sandbox, approval, and 30s command timeout as `run_command`. They are available to Coding (executor fallback) and Other tasks; Email, Calendar, and unclassified tasks cannot run them.
 
+## Custom tabs and per-tab scope
+
+Press `T` from the task list (or the Conductor tab) to open the tab manager.
+
+- **Add a tab** with `a`. Give it a name, a category (Coding, Email, Calendar, Other, or Auto), an optional model override, and a tool set.
+- **Edit a tab** with `enter`. Built-in tabs keep their fixed category but can be renamed and can override their model and tools. Custom tabs can use a fixed category or **Auto**, which lets the classifier choose the category while keeping the task in that tab.
+- **Tools** — by default a tab inherits the tools its category allows. Choosing a custom set can only narrow that category scope, never widen it; the scheduler enforces the same allow-list again at dispatch time. Tasks created in the tab use that tool subset.
+- **Model** — leave it blank to use the global model, or enter any model name supported by the configured provider. The override applies to classification, the task agent, and (for Coding tabs) the smelt session launched with `-m`.
+- **Delete** with `d` on a custom tab. Its tasks fall back to the built-in tab for their category. Built-in tabs cannot be deleted.
+- Coding tasks run inside smelt, so a Coding tab's tool list governs Trout's own fallback executor; smelt's tools are managed by smelt itself.
+
+Tasks created from a custom tab stay there after classification, and the task list's tab bar shows counts per tab.
+
 ## Tabs, classification and coding delegation
 
 New tasks are classified by the configured model into **Email**, **Coding**, **Calendar**, or **Other**. The task waits in Other while classification runs, then moves to its tab. Classification must succeed before any tool can run; if it fails, the task is blocked and reports the error.
 
+For coding tasks the classifier also resolves the project directory and, when the request names one, the project's web page. Both appear in the task header as clickable hyperlinks (`project:` and `link:`), and any URLs in agent replies are clickable too, using OSC 8 terminal hyperlinks. Short URLs stay visible; URLs long enough for the renderer to wrap are shown as a short clickable label (for example `[zoom_us]`) whose target is the full URL, so a Zoom or Meet link can never be split into a broken fragment. Terminals without hyperlink support simply show the text.
+
 - **Email** — Gmail-polled tasks go here directly. Every email task is required to produce a draft, even in summary-only mode; replies are threaded, while tasks you create yourself become new outbound emails.
 - **Coding** — the daemon starts a smelt session inside a detached `screen` server, with the target project as its working directory. Press `enter` on the Coding tab to attach to the live smelt TUI (works while it is still running). Detach with `Ctrl-A D` to return to trout; resumed sessions are relaunched inside `screen` too, so the same detach key always works. To quit smelt entirely, type `/quit` (or `/exit`) at its prompt; pressing `enter` on the Coding tab afterward resumes the saved session. Trout uses GNU screen 5+ with `truecolor on` and `SMELT_COLOR=truecolor`; screen 4 falls back to a 256-color request but macOS's 4.00.03 still reduces that to 16 colors. This is intentionally a background smelt TUI rather than `smelt --headless`, because a headless smelt holds the session lock and cannot be resumed concurrently.
-- **Calendar** — calendar tasks plus a daily overview task created at 8am local time (or when the daemon next starts after 8am).
+- **Calendar** — calendar tasks plus a daily overview task created at 8am local time (or when the daemon next starts after 8am). Event listings include the join URL from Google's Hangout/Meet metadata, and URLs past the description truncation cutoff are kept so conferencing links survive the trip to the model.
 - **Other** — everything else, including tasks waiting for classification.
 
 Tool access is scoped by category and enforced both in the tool schemas sent to the model and again in the executor:

@@ -43,6 +43,11 @@ type Executor struct {
 	cfg       *Config
 	sandbox   *Sandbox // non-nil when tools run against a lazy sandbox
 
+	// tab optionally narrows this run to the tools enabled on a custom tab.
+	// Category scoping still applies on top of it.
+	tab        *TabConfig
+	toolFilter map[string]bool
+
 	// OnToolCall, if set, is invoked with a short human-readable
 	// description right before each tool dispatch — used to surface live
 	// agent activity in the TUI.
@@ -97,6 +102,42 @@ func newSandboxExecutor(sb *Sandbox, category Category) *Executor {
 		sandbox:   sb,
 		toolCache: map[string]string{},
 	}
+}
+
+// newSandboxExecutorForTab adds a per-tab tool filter on top of the category
+// scope. The filter can only narrow what the category already allows.
+func newSandboxExecutorForTab(sb *Sandbox, category Category, tab *TabConfig) *Executor {
+	exec := newSandboxExecutor(sb, category)
+	exec.tab = tab
+	exec.toolFilter = toolFilterForTab(tab, category)
+	return exec
+}
+
+func toolFilterForTab(tab *TabConfig, category Category) map[string]bool {
+	if tab == nil || !tab.RestrictTools {
+		return nil
+	}
+	filter := make(map[string]bool, len(tab.Tools))
+	for _, name := range tab.Tools {
+		if toolAllowedForCategory(category, name) {
+			filter[name] = true
+		}
+	}
+	return filter
+}
+
+func (e *Executor) toolAllowed(name string) bool {
+	category := e.category
+	if category == "" {
+		category = CategoryPending
+	}
+	if !toolAllowedForCategory(category, name) {
+		return false
+	}
+	if e.toolFilter != nil && !e.toolFilter[name] {
+		return false
+	}
+	return true
 }
 
 // resolveSafe resolves path inside the workspace and checks safety.
@@ -167,7 +208,14 @@ func (e *Executor) Dispatch(name string, input map[string]any) (string, error) {
 		// default. Only an explicit CategoryOther is allowed to use all tools.
 		category = CategoryPending
 	}
-	if !toolAllowedForCategory(category, name) {
+	if !e.toolAllowed(name) {
+		if category != "" && toolAllowedForCategory(category, name) {
+			tabName := "current"
+			if e.tab != nil && e.tab.Name != "" {
+				tabName = e.tab.Name
+			}
+			return "", fmt.Errorf("BLOCKED: tool %q is not enabled for the %s tab", name, tabName)
+		}
 		return "", categoryOutOfScopeError(category, name)
 	}
 

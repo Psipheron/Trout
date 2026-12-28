@@ -83,10 +83,19 @@ type Task struct {
 	CurrentActivity string     `json:"current_activity,omitempty"`
 	EmailMeta       *EmailMeta `json:"email_meta,omitempty"`
 
+	// NotifyOnFinish is the opt-in flag from the delegation tool call. Once the
+	// run ends (or fails, or leaves changes to approve) it queues one spoken
+	// notice for the conductor and is cleared, so later runs stay silent.
+	NotifyOnFinish bool `json:"notify_on_finish,omitempty"`
+
 	// Category/ProjectPath are set once by the classifier (or directly by
-	// Gmail polling and the calendar scheduler).
+	// Gmail polling and the calendar scheduler). ProjectURL is the web page
+	// the classifier named for the project, when it supplied one. TabID keeps
+	// a task in a custom tab after classification.
 	Category    Category `json:"category,omitempty"`
 	ProjectPath string   `json:"project_path,omitempty"`
+	ProjectURL  string   `json:"project_url,omitempty"`
+	TabID       string   `json:"tab_id,omitempty"`
 
 	// Coding tasks are delegated to a detached smelt session in a screen
 	// server. Enter on the Coding tab attaches to it.
@@ -96,9 +105,27 @@ type Task struct {
 	SmeltStartedAt *time.Time `json:"smelt_started_at,omitempty"`
 }
 
+// FinishNotice is a completion event waiting to be spoken by the conductor.
+// The daemon (or a coding-agent watcher) writes one when a task delegated with
+// notify_on_finish ends; the conductor TUI drains the queue and speaks it.
+// Kind is "done", "failed", or "approval".
+type FinishNotice struct {
+	ID        string    `json:"id"`
+	TaskID    string    `json:"task_id"`
+	Title     string    `json:"title"`
+	Kind      string    `json:"kind"`
+	Message   string    `json:"message"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// maxFinishNotices keeps the queue from growing without bound if no voice
+// helper ever connects to drain it.
+const maxFinishNotices = 20
+
 type Store struct {
-	Tasks  []*Task `json:"tasks"`
-	nextID int
+	Tasks   []*Task        `json:"tasks"`
+	Notices []FinishNotice `json:"notices,omitempty"`
+	nextID  int
 }
 
 func loadStore() (*Store, error) {
@@ -179,17 +206,31 @@ func (s *Store) addTask(title, description string) *Task {
 }
 
 func (s *Store) addTaskWithCategory(title, description string, category Category, meta *EmailMeta) *Task {
+	return s.addTaskWithOptions(title, description, category, meta, false)
+}
+
+// addTaskWithOptions creates a task and arms its one-shot finish notice in the
+// same write, so the daemon cannot claim the task between creation and arming.
+func (s *Store) addTaskWithOptions(title, description string, category Category, meta *EmailMeta, notifyOnFinish bool) *Task {
+	return s.addTaskInTab(title, description, category, meta, notifyOnFinish, "")
+}
+
+// addTaskInTab is addTaskWithOptions plus the tab the task was created from.
+// A custom tab's ID keeps the task there after classification.
+func (s *Store) addTaskInTab(title, description string, category Category, meta *EmailMeta, notifyOnFinish bool, tabID string) *Task {
 	var t *Task
 	fresh, _ := mutateStore(func(fresh *Store) {
 		fresh.nextID++
 		t = &Task{
-			ID:          newID(),
-			Title:       title,
-			Description: description,
-			Status:      StatusTodo,
-			CreatedAt:   time.Now(),
-			EmailMeta:   meta,
-			Category:    category,
+			ID:             newID(),
+			Title:          title,
+			Description:    description,
+			Status:         StatusTodo,
+			CreatedAt:      time.Now(),
+			EmailMeta:      meta,
+			Category:       category,
+			TabID:          tabID,
+			NotifyOnFinish: notifyOnFinish,
 		}
 		fresh.Tasks = append(fresh.Tasks, t)
 	})
@@ -197,6 +238,24 @@ func (s *Store) addTaskWithCategory(title, description string, category Category
 		s.Tasks = fresh.Tasks
 	}
 	return t
+}
+
+// clearTabID moves tasks out of a deleted custom tab so they fall back to the
+// built-in tab for their category.
+func (s *Store) clearTabID(tabID string) {
+	if tabID == "" {
+		return
+	}
+	fresh, _ := mutateStore(func(fresh *Store) {
+		for _, t := range fresh.Tasks {
+			if t.TabID == tabID {
+				t.TabID = ""
+			}
+		}
+	})
+	if fresh != nil {
+		s.Tasks = fresh.Tasks
+	}
 }
 
 // addEmailTask creates a task carrying the Gmail metadata needed to reply in
@@ -263,14 +322,85 @@ func (s *Store) setTags(id string, tags []string) *Task {
 	return target
 }
 
+// setNotifyOnFinish arms or disarms the one-shot completion notice for a task.
+func (s *Store) setNotifyOnFinish(id string, on bool) *Task {
+	var target *Task
+	fresh, _ := mutateStore(func(fresh *Store) {
+		for _, t := range fresh.Tasks {
+			if t.ID == id {
+				t.NotifyOnFinish = on
+				target = t
+				break
+			}
+		}
+	})
+	if fresh != nil {
+		s.Tasks = fresh.Tasks
+	}
+	return target
+}
+
+// queueFinishNotice records one spoken completion event and clears the task's
+// one-shot notify flag. It returns nil when the flag is no longer armed, so a
+// task that finishes by more than one path is still announced only once.
+func (s *Store) queueFinishNotice(taskID, kind, message string) *FinishNotice {
+	var notice *FinishNotice
+	fresh, _ := mutateStore(func(fresh *Store) {
+		for _, t := range fresh.Tasks {
+			if t.ID != taskID || !t.NotifyOnFinish {
+				continue
+			}
+			n := FinishNotice{
+				ID:        newID(),
+				TaskID:    t.ID,
+				Title:     t.Title,
+				Kind:      kind,
+				Message:   message,
+				CreatedAt: time.Now(),
+			}
+			t.NotifyOnFinish = false
+			if len(fresh.Notices) >= maxFinishNotices {
+				fresh.Notices = fresh.Notices[len(fresh.Notices)-maxFinishNotices+1:]
+			}
+			fresh.Notices = append(fresh.Notices, n)
+			notice = &n
+			break
+		}
+	})
+	if fresh != nil {
+		s.Tasks = fresh.Tasks
+		s.Notices = fresh.Notices
+	}
+	return notice
+}
+
+// takeFinishNotices atomically removes and returns every queued notice. The
+// caller speaks them; if there is no conductor listening they stay queued.
+func (s *Store) takeFinishNotices() []FinishNotice {
+	if len(s.Notices) == 0 {
+		return nil
+	}
+	var out []FinishNotice
+	fresh, _ := mutateStore(func(fresh *Store) {
+		out = append(out, fresh.Notices...)
+		fresh.Notices = nil
+	})
+	if fresh != nil {
+		s.Tasks = fresh.Tasks
+		s.Notices = fresh.Notices
+	}
+	return out
+}
+
 // setCategory records the classifier result and returns the fresh task.
-func (s *Store) setCategory(id string, category Category, projectPath string) *Task {
+func (s *Store) setCategory(id string, category Category, projectPath, projectURL string) *Task {
 	var target *Task
 	fresh, _ := mutateStore(func(fresh *Store) {
 		for _, t := range fresh.Tasks {
 			if t.ID == id {
 				t.Category = category
 				t.ProjectPath = projectPath
+				t.ProjectURL = projectURL
 				target = t
 				break
 			}

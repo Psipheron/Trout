@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"strings"
 )
 
 var configFile = dataPath("config.json")
@@ -33,6 +34,10 @@ type Config struct {
 	WorkDir     string     `json:"work_dir"`
 	LocalURL    string     `json:"local_url"`
 
+	// Tabs are the task-list tabs, in display order. Built-in tabs are always
+	// present; users can append custom tabs with their own tool/model scope.
+	Tabs []TabConfig `json:"tabs,omitempty"`
+
 	// Email
 	EmailMode     EmailMode `json:"email_mode"`
 	EmailProvider string    `json:"email_provider"` // "smtp" | "gmail"
@@ -60,7 +65,16 @@ type Config struct {
 	VoiceBinary  string `json:"voice_binary"`
 	VoiceSocket  string `json:"voice_socket"`
 	VoiceName    string `json:"voice_name"`
+	// VoiceHotkey opens the floating dictation overlay from any app. "off"
+	// disables it.
+	VoiceHotkey string `json:"voice_hotkey"`
 }
+
+// defaultDictationHotkey is a bare function key: it does not collide with
+// macOS input-source switching (Control+Space) or with typing. Users whose
+// top row is set to media keys can change it (e.g. "f6") or enable "Use F1,
+// F2, etc. keys as standard function keys".
+const defaultDictationHotkey = "f8"
 
 func defaultConfig() *Config {
 	return &Config{
@@ -76,6 +90,8 @@ func defaultConfig() *Config {
 		NotifyWebhookFormat: "generic",
 		VoiceBackend:        "kokoro",
 		VoiceName:           "am_puck",
+		VoiceHotkey:         defaultDictationHotkey,
+		Tabs:                defaultTabs(),
 	}
 }
 
@@ -100,6 +116,12 @@ func loadConfig() (*Config, error) {
 	if cfg.VoiceName == "" || (cfg.VoiceBackend == "kokoro" && cfg.VoiceName == "alba") {
 		cfg.VoiceName = defaultVoiceName(cfg.VoiceBackend)
 	}
+	// An empty hotkey means the field predates dictation; keep the default
+	// rather than silently disabling the global shortcut.
+	if strings.TrimSpace(cfg.VoiceHotkey) == "" {
+		cfg.VoiceHotkey = defaultDictationHotkey
+	}
+	cfg.Tabs = normalizeTabs(cfg.Tabs)
 	return cfg, nil
 }
 
@@ -111,6 +133,7 @@ func defaultVoiceName(backend string) string {
 }
 
 func saveConfig(cfg *Config) error {
+	cfg.Tabs = normalizeTabs(cfg.Tabs)
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err

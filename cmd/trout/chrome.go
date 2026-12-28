@@ -62,7 +62,8 @@ func renderTopBar(width int, section, right string) string {
 	width = screenWidth(width)
 
 	// Reserve room for the brand chip before truncating the section label.
-	brandBudget := lipgloss.Width(" TROUT  ▸ ")
+	brand := styleBarBrand.Render("◆ TROUT")
+	brandBudget := lipgloss.Width(brand) + 5
 	if maxSection := width - brandBudget - 2; len(section) > maxSection && maxSection >= 0 {
 		section = truncate(section, maxSection)
 	}
@@ -70,8 +71,7 @@ func renderTopBar(width int, section, right string) string {
 		right = truncate(right, maxRight)
 	}
 
-	left := styleBar.Render(" ") +
-		styleBarBrand.Render("TROUT") +
+	left := brand +
 		styleBar.Render("  ") +
 		styleBarSep.Render("▸") +
 		styleBar.Render(" ") +
@@ -93,7 +93,9 @@ func renderTopBar(width int, section, right string) string {
 	line := left + styleBar.Render(strings.Repeat(" ", gap)) + rightText
 	line = padStyled(line, width, styleBar)
 
-	rule := styleBarRule.Render(strings.Repeat("─", width))
+	accent := max(1, width/5)
+	rule := styleBarRule.Render(strings.Repeat("─", accent)) +
+		styleBorderRule.Render(strings.Repeat("─", max(0, width-accent)))
 	return line + "\n" + rule
 }
 
