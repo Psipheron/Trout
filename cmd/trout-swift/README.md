@@ -477,6 +477,14 @@ Generated cache artifacts (`__pycache__`, `.pyc`, `.pytest_cache`, etc.) are
 excluded from worktree review. Stop (task header or conductor) cancels the
 active command/agent loop and leaves the task in `todo`.
 
+The native agent **auto-compacts** its conversation before each model call:
+when the estimated history exceeds 75% of `coding_context_tokens` (default
+18,000; configurable under **Settings → Coding agent → Context budget**), older
+exchanges are summarized into a compact context note while recent tool results
+are kept (and oversized recent tool outputs are trimmed to fit). This keeps long
+coding sessions under the local model's 32k window without losing the task or
+current edits.
+
 OpenCode CLI support is still available as a fallback: set
 `coding_backend` to `"opencode"` under **Settings → Coding agent** and configure
 `opencode_binary` / `opencode_model`. In that mode the existing OpenCode JSON

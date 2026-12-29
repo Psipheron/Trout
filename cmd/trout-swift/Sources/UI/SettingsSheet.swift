@@ -32,6 +32,7 @@ final class SettingsContentView: FlippedView {
     let codingModelField = makeTextField(placeholder: "Laguna-XS-2.1-4bit", font: Theme.font(11.5, mono: true))
     let codingURLField = makeTextField(placeholder: "http://127.0.0.1:8083/v1", font: Theme.font(11.5, mono: true))
     let codingKeyField = makeTextField(placeholder: "inferrax", font: Theme.font(11.5, mono: true))
+    let codingContextField = makeTextField(placeholder: "18000", font: Theme.font(11.5, mono: true))
     let opencodeBinaryField = makeTextField(placeholder: "auto-detect (opencode on PATH)", font: Theme.font(11.5, mono: true))
     let opencodeModelField = makeTextField(placeholder: "opencode default (e.g. ollama-cloud/deepseek-v4.1-flash)", font: Theme.font(11.5, mono: true))
     let worktreeEnabled = NSButton(checkboxWithTitle: "Sandbox coding in a git worktree (with MXC when available)", target: nil, action: nil)
@@ -96,6 +97,7 @@ final class SettingsContentView: FlippedView {
         codingModelField.stringValue = cfg.codingModel
         codingURLField.stringValue = cfg.codingURL
         codingKeyField.stringValue = cfg.codingAPIKey
+        codingContextField.stringValue = "\(cfg.codingContextTokens)"
         opencodeBinaryField.stringValue = cfg.opencodeBinary
         opencodeModelField.stringValue = cfg.opencodeModel
         worktreeEnabled.state = cfg.worktreeEnabled ? .on : .off
@@ -300,6 +302,7 @@ final class SettingsContentView: FlippedView {
             row("Native model", well(codingModelField)),
             row("Native URL", well(codingURLField)),
             row("Native API key", well(codingKeyField)),
+            row("Context budget", well(codingContextField, width: 110), extra: makeLabel("Tokens before auto-compaction", font: Theme.font(11), color: Theme.textMuted)),
             row("Worktree sandbox", worktreeEnabled),
             row("opencode binary", well(opencodeBinaryField)),
             row("OpenCode model", well(opencodeModelField)),
@@ -354,6 +357,7 @@ final class SettingsContentView: FlippedView {
         if new.codingURL.isEmpty { new.codingURL = "http://127.0.0.1:8083/v1" }
         new.codingAPIKey = codingKeyField.stringValue.trimmingCharacters(in: .whitespaces)
         if new.codingAPIKey.isEmpty { new.codingAPIKey = "inferrax" }
+        new.codingContextTokens = max(2000, min(Int(codingContextField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 18000, 120000))
         new.opencodeBinary = opencodeBinaryField.stringValue.trimmingCharacters(in: .whitespaces)
         new.opencodeModel = opencodeModelField.stringValue.trimmingCharacters(in: .whitespaces)
         new.worktreeEnabled = worktreeEnabled.state == .on

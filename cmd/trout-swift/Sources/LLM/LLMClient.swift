@@ -125,7 +125,9 @@ final class LLMClient {
         onTool: (@Sendable (String) -> Void)? = nil,
         jsonMode: Bool = false,
         reasoningEffort: String? = nil,
-        shouldStop: (@Sendable () -> Bool)? = nil
+        shouldStop: (@Sendable () -> Bool)? = nil,
+        contextBudget: Int = 0,
+        onCompact: (@Sendable () -> Void)? = nil
     ) async throws -> String {
         if config.provider != "local" && config.apiKey.isEmpty {
             throw LLMError.missingKey(config.provider)
@@ -137,7 +139,8 @@ final class LLMClient {
         } else {
             return try await runOpenAILoop(config: config, system: system, messages: messages, tools: tools,
                                            dispatch: dispatch, onTool: onTool, tracker: &tracker,
-                                           jsonMode: jsonMode, reasoningEffort: reasoningEffort, shouldStop: shouldStop)
+                                           jsonMode: jsonMode, reasoningEffort: reasoningEffort, shouldStop: shouldStop,
+                                           contextBudget: contextBudget, onCompact: onCompact)
         }
     }
 
@@ -206,14 +209,32 @@ final class LLMClient {
         tracker: inout [String: Int],
         jsonMode: Bool = false,
         reasoningEffort: String? = nil,
-        shouldStop: (@Sendable () -> Bool)? = nil
+        shouldStop: (@Sendable () -> Bool)? = nil,
+        contextBudget: Int = 0,
+        onCompact: (@Sendable () -> Void)? = nil
     ) async throws -> String {
         var raw: [[String: Any]] = [["role": "system", "content": system]]
         raw.append(contentsOf: messages.map { ["role": $0.role, "content": $0.content] })
         var useJsonMode = jsonMode
         var effort = reasoningEffort
+        var compactCount = 0
         while true {
             if shouldStop?() == true { return "Cancelled." }
+            if contextBudget > 0 && compactCount < 32 {
+                let trigger = max(1200, contextBudget * 3 / 4)
+                let estimate = Self.estimateConversationTokens(raw)
+                if estimate > trigger {
+                    onCompact?()
+                    if let compacted = try? await compactOpenAIMessages(
+                        config: config, raw: raw, trigger: trigger, tailBudget: max(400, contextBudget * 2 / 5)
+                    ) {
+                        raw = compacted
+                        compactCount += 1
+                    } else {
+                        compactCount += 1
+                    }
+                }
+            }
             let response: LLMResponse
             do {
                 response = try await openAIRequest(config: config, messages: raw, tools: tools, rawMessages: nil,
@@ -374,6 +395,166 @@ final class LLMClient {
         }
         let finish = choice["finish_reason"] as? String ?? ""
         return LLMResponse(text: text, toolUses: uses, stopReason: finish)
+    }
+
+    private static func estimateTokens(_ text: String) -> Int {
+        if text.isEmpty { return 0 }
+        return max(1, text.utf8.count / 3)
+    }
+
+    private static func messageTokens(_ msg: [String: Any]) -> Int {
+        var n = 6
+        if let content = msg["content"] as? String { n += estimateTokens(content) }
+        if let calls = msg["tool_calls"] as? [[String: Any]] {
+            for call in calls {
+                if let fn = call["function"] as? [String: Any] {
+                    if let name = fn["name"] as? String { n += estimateTokens(name) }
+                    if let args = fn["arguments"] as? String { n += estimateTokens(args) }
+                }
+            }
+        }
+        if let name = msg["name"] as? String { n += estimateTokens(name) }
+        return n
+    }
+
+    private static func estimateConversationTokens(_ raw: [[String: Any]]) -> Int {
+        guard raw.count > 1 else { return 0 }
+        return raw[1...].reduce(0) { $0 + messageTokens($1) }
+    }
+
+    private static func renderForSummary(_ msg: [String: Any]) -> String {
+        let role = msg["role"] as? String ?? "?"
+        if role == "system" { return "" }
+        var out = "[\(role)]"
+        if let name = msg["name"] as? String, !name.isEmpty { out += " \(name)" }
+        if let content = msg["content"] as? String, !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let cap = role == "tool" ? 1400 : 2200
+            let trimmed = content.count > cap ? String(content.prefix(cap)) + "…" : content
+            out += "\n" + trimmed
+        }
+        if let calls = msg["tool_calls"] as? [[String: Any]] {
+            for call in calls {
+                if let fn = call["function"] as? [String: Any] {
+                    let name = fn["name"] as? String ?? "tool"
+                    let args = fn["arguments"] as? String ?? "{}"
+                    let cap = args.count > 700 ? String(args.prefix(700)) + "…" : args
+                    out += "\n-> call \(name)(\(cap))"
+                }
+            }
+        }
+        return out
+    }
+
+    private func contextBudgetChars(trigger: Int) -> Int {
+        // Summary budget is roughly 10% of the context tokens (~3 chars/token).
+        return max(400, trigger * 4 / 5)
+    }
+
+    /// Summarize older tool-loop messages into a compact user note while keeping
+    /// a valid recent tail (never starting on a tool result without its call).
+    private func compactOpenAIMessages(config: Config, raw: [[String: Any]],
+                                       trigger: Int, tailBudget: Int) async throws -> [[String: Any]] {
+        guard raw.count > 2, let system = raw.first else { return raw }
+        var tailStart = raw.count
+        var tailTokens = 0
+        var i = raw.count - 1
+        while i >= 1 {
+            let mt = Self.messageTokens(raw[i])
+            if tailStart < raw.count && tailTokens + mt > tailBudget { break }
+            tailStart = i
+            tailTokens += mt
+            i -= 1
+        }
+        // A tail must never start with a tool result: pull back to the
+        // assistant message that issued the matching tool_calls.
+        while tailStart > 1, (raw[tailStart]["role"] as? String) == "tool" {
+            tailStart -= 1
+        }
+        if tailStart <= 1 {
+            // Keep at least the most recent complete exchange if possible.
+            tailStart = min(raw.count - 1, 2)
+            while tailStart < raw.count, (raw[tailStart]["role"] as? String) == "tool" { tailStart += 1 }
+            if tailStart >= raw.count { return raw }
+        }
+        let old = Array(raw[1..<tailStart])
+        guard !old.isEmpty else { return raw }
+        var transcript = ""
+        for msg in old {
+            let piece = Self.renderForSummary(msg)
+            if piece.isEmpty { continue }
+            if transcript.count + piece.count > 56000 {
+                transcript += "\n…[earlier transcript truncated]"
+                break
+            }
+            transcript += piece + "\n"
+        }
+        let summaryPrompt = """
+        You are compacting a coding agent conversation so it can continue in a smaller context window.
+        Write a terse but complete plain-text summary (maximum ~300 words) preserving:
+        - the user's task and constraints,
+        - files/directories inspected, created, or modified with exact paths,
+        - important code symbols, edits made, and key excerpts/decisions,
+        - commands run and their important results/failures,
+        - current progress and the exact next steps.
+        Do not invent facts. Do not use markdown fences. Start directly with the summary.
+        """
+        var summary = ""
+        do {
+            summary = try await completeText(
+                config: config,
+                system: summaryPrompt,
+                messages: [LLMMessage(role: "user", content: "Conversation transcript to compact:\n\n" + transcript)],
+                reasoningEffort: "off"
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            summary = ""
+        }
+        let maxSummaryChars = min(4000, max(600, contextBudgetChars(trigger: trigger)))
+        if summary.count > maxSummaryChars {
+            summary = String(summary.prefix(maxSummaryChars)) + "…"
+        }
+        if summary.isEmpty {
+            summary = "Earlier \(old.count) messages were compacted due to context limits. Continue from the most recent tool results and preserve the original task."
+        }
+        let note: [String: Any] = [
+            "role": "user",
+            "content": "[Compacted earlier conversation — preserve this context]\n" + summary + "\n\nContinue the task from the recent messages below. Do not repeat completed work.",
+        ]
+        var out: [[String: Any]] = [system, note]
+        out.append(contentsOf: raw[tailStart...])
+        // If the tail cut starts with an orphaned tool result (malformed history),
+        // drop those results so the compacted request always validates.
+        while out.count > 2, (out[2]["role"] as? String) == "tool" {
+            out.remove(at: 2)
+        }
+        // A single recent tool output can be much larger than the tail budget.
+        // Shrink the largest retained contents until the compacted history is
+        // safely below the trigger instead of immediately compacting again.
+        var guardRounds = 0
+        while Self.estimateConversationTokens(out) > trigger && guardRounds < 12 {
+            guardRounds += 1
+            var largestIdx = -1
+            var largestLen = 0
+            for idx in 2..<out.count {
+                if let content = out[idx]["content"] as? String, content.count > largestLen, content.count > 200 {
+                    largestIdx = idx
+                    largestLen = content.count
+                }
+            }
+            if largestIdx < 0 { break }
+            var msg = out[largestIdx]
+            let content = msg["content"] as? String ?? ""
+            let keep = max(200, content.count / 2)
+            msg["content"] = String(content.prefix(keep)) + "\n… (truncated during compaction)"
+            out[largestIdx] = msg
+        }
+        if ProcessInfo.processInfo.environment["TROUT_COMPACT_DEBUG"] == "1" {
+            let before = Self.estimateConversationTokens(raw)
+            let after = Self.estimateConversationTokens(out)
+            let line = "[trout-compact] \(raw.count) msgs/\(before) tok -> \(out.count) msgs/\(after) tok (summary \(summary.count) chars)\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+        return out
     }
 
     private func openAIBaseURL(_ config: Config) -> String {

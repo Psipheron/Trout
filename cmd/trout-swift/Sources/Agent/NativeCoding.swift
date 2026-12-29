@@ -83,7 +83,9 @@ enum NativeCodingRunner {
                     try await executor.dispatch(name, input)
                 },
                 reasoningEffort: config.codingReasoningEffort.isEmpty ? nil : config.codingReasoningEffort,
-                shouldStop: { isCancelled(taskID) }
+                shouldStop: { isCancelled(taskID) },
+                contextBudget: max(2000, config.codingContextTokens),
+                onCompact: { onActivity("Compacting context…") }
             )
             if isCancelled(taskID) {
                 return RunResult(text: reply, files: executor.written, cancelled: true)
