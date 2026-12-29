@@ -50,8 +50,10 @@ LAGUNA_KV_CACHE="${LAGUNA_KV_CACHE:-fp16}"
 # prefix, one for general traffic.
 QWEN_PREFIX_CACHE_ENTRIES="${QWEN_PREFIX_CACHE_ENTRIES:-2}"
 GLIMMER_PREFIX_CACHE_ENTRIES="${GLIMMER_PREFIX_CACHE_ENTRIES:-0}"
-# Laguna does not implement decoder state export/cloning yet, so keep warm slots off.
-LAGUNA_PREFIX_CACHE_ENTRIES="${LAGUNA_PREFIX_CACHE_ENTRIES:-0}"
+# Laguna caches warm prompt prefixes in RAM (2 slots) so OpenCode tool loops reuse
+# the shared system+tools history instead of re-prefilling ~28k tokens every turn.
+# SSD state export is not implemented yet; disk cache stays off globally.
+LAGUNA_PREFIX_CACHE_ENTRIES="${LAGUNA_PREFIX_CACHE_ENTRIES:-2}"
 # Disk KV cache disabled by default: its snapshot exports/restores grew Qwen's
 # Metal footprint from ~4.8 GiB to ~15 GiB and added several GiB of file cache.
 # Override with INFERRAX_PREFIX_CACHE_DISK_SIZE=4g if you want SSD prefix reuse.

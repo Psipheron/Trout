@@ -1528,18 +1528,26 @@ index 062fac3..5da5795 100644
              0
          }
 diff --git a/src/decoder.rs b/src/decoder.rs
-index bccea13..1440747 100644
+index bccea13..ebbc95f 100644
 --- a/src/decoder.rs
 +++ b/src/decoder.rs
 @@ -2,6 +2,7 @@ use crate::{
      Checkpoint,
      deepseek::{DeepSeek, DeepSeekPromptSnap},
      inkling2::{Inkling2, Inkling2PromptSnap},
-+    laguna::Laguna,
++    laguna::{Laguna, LagunaPromptSnap},
      mistral5::{Mistral5, Mistral5PromptSnap},
      muse_glimmer::{MuseGlimmer, MuseGlimmerPromptSnap},
      qwen4::{Qwen4, Qwen4PromptSnap},
-@@ -27,6 +28,7 @@ pub(crate) mod state_kind {
+@@ -13,6 +14,7 @@ use std::sync::Arc;
+ pub(crate) enum PromptSnapshot {
+     DeepSeek(DeepSeekPromptSnap),
+     Inkling2(Inkling2PromptSnap),
++    Laguna(LagunaPromptSnap),
+     Mistral5(Mistral5PromptSnap),
+     MuseGlimmer(MuseGlimmerPromptSnap),
+     Qwen4(Qwen4PromptSnap),
+@@ -27,6 +29,7 @@ pub(crate) mod state_kind {
      pub(crate) const QWEN4: u32 = 5;
      pub(crate) const QWEN35: u32 = 6;
      pub(crate) const MISTRAL5: u32 = 7;
@@ -1547,7 +1555,15 @@ index bccea13..1440747 100644
  }
  
  /// Complete, self-contained decoder state at `pos` for the persistent SSD
-@@ -86,6 +88,7 @@ pub fn greedy_token(logits: &[f32]) -> Result<u32, String> {
+@@ -46,6 +49,7 @@ impl PromptSnapshot {
+         match self {
+             Self::DeepSeek(s) => s.pos,
+             Self::Inkling2(s) => s.pos,
++            Self::Laguna(s) => s.pos,
+             Self::Mistral5(s) => s.pos,
+             Self::MuseGlimmer(s) => s.pos,
+             Self::Qwen4(s) => s.pos,
+@@ -86,6 +90,7 @@ pub fn greedy_token(logits: &[f32]) -> Result<u32, String> {
  enum State {
      DeepSeek(DeepSeek),
      Inkling2(Inkling2),
@@ -1555,7 +1571,7 @@ index bccea13..1440747 100644
      MuseGlimmer(MuseGlimmer),
      Qwen35(Qwen35),
      Qwen4(Qwen4),
-@@ -142,6 +145,7 @@ impl Checkpoint {
+@@ -142,6 +147,7 @@ impl Checkpoint {
                  State::Inkling2(Inkling2::new(self)?)
              }
              "muse_glimmer" | "muse_glimmer_text" => State::MuseGlimmer(MuseGlimmer::new(self)?),
@@ -1563,7 +1579,7 @@ index bccea13..1440747 100644
              "deepseek_v41"
              | "deepseek_v41_text"
              | "deepseek_v3"
-@@ -155,6 +159,7 @@ impl Checkpoint {
+@@ -155,6 +161,7 @@ impl Checkpoint {
              State::DeepSeek(s) => s.vocab_size(),
              State::Inkling2(s) => s.vocab_size(),
              State::MuseGlimmer(s) => s.vocab_size(),
@@ -1571,7 +1587,7 @@ index bccea13..1440747 100644
              _ => vocab,
          };
          let limit = match &mut state {
-@@ -195,6 +200,18 @@ impl Checkpoint {
+@@ -195,6 +202,18 @@ impl Checkpoint {
                      cap
                  }
              }
@@ -1590,15 +1606,15 @@ index bccea13..1440747 100644
          };
          Ok(Decoder { checkpoint: self, state, vocab, position: Some(0), limit, multimodal: None })
      }
-@@ -229,6 +246,7 @@ impl Decoder<'_> {
+@@ -229,6 +248,7 @@ impl Decoder<'_> {
              State::MuseGlimmer(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::MuseGlimmer),
              State::Qwen4(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen4),
              State::Qwen35(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen35),
-+            State::Laguna(_) => None,
++            State::Laguna(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Laguna),
          }
      }
  
-@@ -247,6 +265,7 @@ impl Decoder<'_> {
+@@ -247,6 +267,7 @@ impl Decoder<'_> {
              State::MuseGlimmer(s) => (state_kind::MUSE_GLIMMER, s.export_state(c, pos)?),
              State::Qwen4(s) => (state_kind::QWEN4, s.export_state(c, pos)?),
              State::Qwen35(s) => (state_kind::QWEN35, s.export_state(c, pos)?),
@@ -1606,7 +1622,7 @@ index bccea13..1440747 100644
          };
          Some(StateExport { kind, pos, meta, bufs })
      }
-@@ -267,6 +286,7 @@ impl Decoder<'_> {
+@@ -267,6 +288,7 @@ impl Decoder<'_> {
              (State::MuseGlimmer(s), state_kind::MUSE_GLIMMER) => s.import_state(c, pos, meta, bufs),
              (State::Qwen4(s), state_kind::QWEN4) => s.import_state(c, pos, meta, bufs),
              (State::Qwen35(s), state_kind::QWEN35) => s.import_state(c, pos, meta, bufs),
@@ -1614,7 +1630,7 @@ index bccea13..1440747 100644
              _ => false,
          };
          if ok {
-@@ -326,6 +346,7 @@ impl Decoder<'_> {
+@@ -326,6 +348,7 @@ impl Decoder<'_> {
              State::MuseGlimmer(_) => state_kind::MUSE_GLIMMER,
              State::Qwen4(_) => state_kind::QWEN4,
              State::Qwen35(_) => state_kind::QWEN35,
@@ -1622,24 +1638,23 @@ index bccea13..1440747 100644
          }
      }
  
-@@ -374,6 +395,7 @@ impl Decoder<'_> {
+@@ -374,6 +397,7 @@ impl Decoder<'_> {
              (State::MuseGlimmer(s), PromptSnapshot::MuseGlimmer(ms)) => s.restore_prompt_snapshot(self.checkpoint, ms),
              (State::Qwen4(s), PromptSnapshot::Qwen4(qs)) => s.restore_prompt_snapshot(self.checkpoint, qs),
              (State::Qwen35(s), PromptSnapshot::Qwen35(qs)) => s.restore_prompt_snapshot(self.checkpoint, qs),
-+            (State::Laguna(_), _) => false,
++            (State::Laguna(s), PromptSnapshot::Laguna(ls)) => s.restore_prompt_snapshot(self.checkpoint, ls),
              _ => false,
          };
          if ok {
-@@ -394,7 +416,7 @@ impl Decoder<'_> {
+@@ -394,6 +418,7 @@ impl Decoder<'_> {
              State::Inkling2(s) => State::Inkling2(s.clone_live(self.checkpoint, pos)?),
              State::MuseGlimmer(s) => State::MuseGlimmer(s.clone_live(self.checkpoint, pos)?),
              State::Qwen4(s) => State::Qwen4(s.clone_live(self.checkpoint, pos)?),
--            State::Mistral5(_) | State::Qwen35(_) => return None,
-+            State::Mistral5(_) | State::Qwen35(_) | State::Laguna(_) => return None,
++            State::Laguna(s) => State::Laguna(s.clone_live(self.checkpoint, pos)?),
+             State::Mistral5(_) | State::Qwen35(_) => return None,
          };
          Some(Self {
-             checkpoint: self.checkpoint,
-@@ -435,6 +457,13 @@ impl Decoder<'_> {
+@@ -435,6 +460,13 @@ impl Decoder<'_> {
              let (logits, _) = s.forward_tokens(self.checkpoint, tokens, start, true)?;
              return self.finish_projection(end, logits);
          }
@@ -1653,7 +1668,7 @@ index bccea13..1440747 100644
          let (end, hidden) = self.forward_chunk(tokens)?;
          let logits = self.checkpoint.linear(self.head(), &hidden)?;
          self.finish_projection(end, logits)
-@@ -607,6 +636,7 @@ impl Decoder<'_> {
+@@ -607,6 +639,7 @@ impl Decoder<'_> {
              State::MuseGlimmer(s) => s.can_verify(),
              State::Qwen4(s) => s.can_verify(),
              State::Mistral5(s) => s.can_verify(),
@@ -1661,7 +1676,7 @@ index bccea13..1440747 100644
              _ => false,
          }
      }
-@@ -733,6 +763,23 @@ impl Decoder<'_> {
+@@ -733,6 +766,23 @@ impl Decoder<'_> {
                  Ok((ids, submitted, replayed, captured))
              }).collect();
          }
@@ -1685,7 +1700,7 @@ index bccea13..1440747 100644
          if matches!(first.state, State::Mistral5(_)) {
              if rows.len() == 1
                  || !rows.iter().all(|(d, _)| std::ptr::eq(d.checkpoint, c) && matches!(d.state, State::Mistral5(_)))
-@@ -900,6 +947,7 @@ impl Decoder<'_> {
+@@ -900,6 +950,7 @@ impl Decoder<'_> {
              State::Qwen35(s) => s.head.as_str(),
              State::Qwen4(s) => s.head,
              State::Mistral5(_) => "language_model.lm_head",
@@ -1693,7 +1708,7 @@ index bccea13..1440747 100644
          }
      }
  
-@@ -938,6 +986,14 @@ impl Decoder<'_> {
+@@ -938,6 +989,14 @@ impl Decoder<'_> {
              self.finish_advance(end);
              return Ok(());
          }
@@ -1708,7 +1723,7 @@ index bccea13..1440747 100644
          let (end, _) = self.forward_chunk(tokens)?;
          self.finish_advance(end);
          Ok(())
-@@ -953,7 +1009,7 @@ impl Decoder<'_> {
+@@ -953,7 +1012,7 @@ impl Decoder<'_> {
          }
          let end = pos.checked_add(tokens.len()).ok_or("context length overflow")?;
          match &self.state {
@@ -1717,7 +1732,7 @@ index bccea13..1440747 100644
              State::Qwen4(s) => s.check_position(end - 1)?,
              State::Mistral5(s) => s.check_position(end - 1)?,
          }
-@@ -1018,6 +1074,20 @@ impl Decoder<'_> {
+@@ -1018,6 +1077,20 @@ impl Decoder<'_> {
              )?;
              return Ok((end, Vec::new(), captured, pre_tok));
          }
@@ -2228,10 +2243,10 @@ index d509c58..efbdebf 100644
  }
 diff --git a/src/laguna.rs b/src/laguna.rs
 new file mode 100644
-index 0000000..5f025b3
+index 0000000..da9d9a6
 --- /dev/null
 +++ b/src/laguna.rs
-@@ -0,0 +1,1416 @@
+@@ -0,0 +1,1499 @@
 +//! Laguna XS 2.1 (33B MoE, 3B active): hybrid sliding/global gated attention +
 +//! 256-expert top-8 sigmoid MoE, built on Inferrax's modular Metal OpsTape.
 +//!
@@ -2240,7 +2255,7 @@ index 0000000..5f025b3
 +//! OpsTape, and single-command-buffer prefill chunks.
 +
 +use crate::checkpoint::{Checkpoint, KvCacheMode};
-+use crate::linear::{Linear, NativeProjection};
++use crate::linear::{BufferSnapshot, Linear, NativeProjection};
 +use crate::ops::{
 +    OpsAttnParams, OpsBuffer, OpsLagunaKvParams, OpsMoeBucket, OpsMoeParams, OpsMoePlanePtr,
 +    OpsPostPreNormXhParams, OpsRouteParams, OpsTape,
@@ -2738,6 +2753,15 @@ index 0000000..5f025b3
 +    Ok(LagunaExperts { planes, _bufs: bufs, slab_handles })
 +}
 +
++/// Rewind snapshot for Laguna prefix caching. Full-attention KV caches are
++/// position-indexed, so slots at positions <= `pos` are never mutated by later
++/// decode and need no copy. Sliding-window ring caches wrap and are copied.
++pub(crate) struct LagunaPromptSnap {
++    pub(crate) pos: usize,
++    sliding_caps: Vec<usize>,
++    bufs: Option<BufferSnapshot>,
++}
++
 +impl Laguna {
 +    pub(crate) fn new(c: &Checkpoint) -> Result<Self, String> {
 +        let cfg = LagunaConfig::from_checkpoint(c)?;
@@ -2878,6 +2902,80 @@ index 0000000..5f025b3
 +    pub(crate) fn vocab_size(&self) -> usize { self.cfg.vocab }
 +    pub(crate) fn context_limit(&self) -> usize { self.limit }
 +    pub(crate) fn set_context_limit(&mut self, limit: usize) { self.limit = limit.min(self.cfg.max_pos); }
++
++    pub(crate) fn snapshot_prompt(&self, c: &Checkpoint, pos: usize) -> Option<LagunaPromptSnap> {
++        let gpu = c.gpu().ok()?;
++        let mut sliding_caps = Vec::new();
++        let mut ptrs = Vec::new();
++        for kv in &self.kv {
++            if kv.is_sliding {
++                sliding_caps.push(kv.cap);
++                ptrs.push(kv.k.raw());
++                ptrs.push(kv.v.raw());
++            }
++        }
++        let bufs = if ptrs.is_empty() {
++            None
++        } else {
++            Some(gpu.clone_buffers(&ptrs)?)
++        };
++        Some(LagunaPromptSnap { pos, sliding_caps, bufs })
++    }
++
++    pub(crate) fn restore_prompt_snapshot(&mut self, c: &Checkpoint, snap: &LagunaPromptSnap) -> bool {
++        let Ok(gpu) = c.gpu() else { return false };
++        let mut ptrs = Vec::new();
++        let mut n = 0usize;
++        for kv in &self.kv {
++            if kv.is_sliding {
++                if snap.sliding_caps.get(n).copied() != Some(kv.cap) {
++                    return false;
++                }
++                n += 1;
++                ptrs.push(kv.k.raw());
++                ptrs.push(kv.v.raw());
++            }
++        }
++        if n != snap.sliding_caps.len() {
++            return false;
++        }
++        match &snap.bufs {
++            Some(bufs) => gpu.restore_buffers(bufs, &ptrs),
++            None => ptrs.is_empty(),
++        }
++    }
++
++    pub(crate) fn clone_live(&mut self, c: &Checkpoint, pos: usize) -> Option<Self> {
++        if pos == 0 {
++            return None;
++        }
++        let gpu = c.gpu().ok()?;
++        let mut cloned = Self::new(c).ok()?;
++        cloned.limit = self.limit;
++        for (dst, src) in cloned.kv.iter_mut().zip(&self.kv) {
++            if dst.cap < src.cap {
++                dst.ensure_cap(gpu, src.cap, 0).ok()?;
++            }
++            if dst.cap != src.cap {
++                return None;
++            }
++        }
++        let mut src_ptrs = Vec::with_capacity(self.kv.len() * 2);
++        let mut dst_ptrs = Vec::with_capacity(self.kv.len() * 2);
++        for kv in &self.kv {
++            src_ptrs.push(kv.k.raw());
++            src_ptrs.push(kv.v.raw());
++        }
++        for kv in &cloned.kv {
++            dst_ptrs.push(kv.k.raw());
++            dst_ptrs.push(kv.v.raw());
++        }
++        let bufs = gpu.clone_buffers(&src_ptrs)?;
++        if !gpu.restore_buffers(&bufs, &dst_ptrs) {
++            return None;
++        }
++        Some(cloned)
++    }
 +
 +    fn attn_params(&self, layer: &LagunaLayer, cache: &KvCache, count: usize, base_pos: usize) -> OpsAttnParams {
 +        OpsAttnParams {
@@ -3890,7 +3988,7 @@ index 1507214..b497cd6 100644
  }
  
 diff --git a/src/scheduler.rs b/src/scheduler.rs
-index b422073..cd023c2 100644
+index b422073..ca348ce 100644
 --- a/src/scheduler.rs
 +++ b/src/scheduler.rs
 @@ -259,7 +259,7 @@ impl<'a> Scheduler<'a> {
@@ -3902,6 +4000,16 @@ index b422073..cd023c2 100644
          }
          let builtin_mtp = dflash.is_none() && lookahead > 0 && decoder.has_builtin_mtp();
          let model_type = checkpoint
+@@ -269,7 +269,8 @@ impl<'a> Scheduler<'a> {
+             .unwrap_or("");
+         let supports_clone_live = matches!(
+             model_type,
+-            "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text" | "muse_glimmer" | "muse_glimmer_text"
++            "inkling2" | "inkling2_text" | "inkling2_loop" | "inkling2_loop_text"
++                | "muse_glimmer" | "muse_glimmer_text" | "laguna"
+         ) || (model_type == "qwen4_moe_text" && decoder.can_verify());
+         let vocab = decoder.vocab_size() as u32;
+         let head = decoder.head().to_owned();
 diff --git a/src/server.rs b/src/server.rs
 index 6d7c6f2..752dbb0 100644
 --- a/src/server.rs

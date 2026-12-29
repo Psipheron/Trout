@@ -248,8 +248,9 @@ patch adds `src/laguna.rs`, Laguna Metal ops, FP16 KV caches, and a native
 `laguna` chat template / poolside_v1 tool+reasoning parser for OpenAI and
 Anthropic endpoints. Thinking follows the template's boolean switch:
 non-`off` effort levels emit ` thinking`, `off` jumps straight to the answer.
-Prefix-state export/cloning is not implemented yet, so the serving script keeps
-`--prefix-cache-entries 0` and disables the disk KV cache.
+RAM prompt-prefix snapshots/cloning are enabled (`--prefix-cache-entries 2`) so
+OpenCode tool loops reuse the shared system+tools prefix instead of re-prefilling
+~28k tokens each turn. SSD state export is still disabled (`--prefix-cache-disk-size 0`).
 
 ### Inferrax viability
 
@@ -284,7 +285,7 @@ second model copy:
 | Port | Model | Extra flags | Footprint |
 | --- | --- | --- | --- |
 | `127.0.0.1:8082` | `Qwen3.5-9B-4bit` (conductor + general) | `--effort off` `--cc 4` `--prefix-cache-entries 2` | ~4.3–7 GiB |
-| `127.0.0.1:8083` | `Laguna-XS-2.1-4bit` (OpenCode/Smelt coding) | `--effort low` `--cc 1` `--kv-cache fp16` `--prefix-cache-entries 0` `--draft ~/.omlx/models/Laguna-XS-2.1-DFlash` | ~19.5–21 GiB |
+| `127.0.0.1:8083` | `Laguna-XS-2.1-4bit` (OpenCode/Smelt coding) | `--effort low` `--cc 1` `--kv-cache fp16` `--prefix-cache-entries 2` `--draft ~/.omlx/models/Laguna-XS-2.1-DFlash` | ~20–24 GiB |
 | `127.0.0.1:8081` | `Muse-Glimmer-1.5-30B-MLX-4bit` (optional escalation) | `--kv-cache int8 --draft …assistant --effort low --cc 1` | ~17–22 GiB |
 
 All use `--plain --max-model-len 32k --prefix-cache-disk-size 0` and expose
@@ -315,6 +316,10 @@ auth (any non-empty key, e.g. `inferrax`, is accepted by clients).
   depth up to 15 drafts). Drafts are non-authoritative: every proposal is
   verified by the target model. Without a draft directory attached, Laguna
   falls back to Inferrax prompt/suffix-lookup speculation (`lookahead=8`).
+- Laguna keeps two warm RAM prompt-prefix entries. Repeated agent turns hit
+  the cached prefix (e.g. a 3.2k-token prompt dropped from 4.9 s to 0.23 s TTFT,
+  5.3 s to 0.54 s total for 48 output tokens), which removes the ~10–50 s
+  re-prefill tax on OpenCode tool loops.
 - SSD disk KV cache is disabled by default: its snapshot exports/restores
   grew Qwen's footprint to ~15 GiB and added several GiB to Cached Files.
   Override with `INFERRAX_PREFIX_CACHE_DISK_SIZE=4g` to enable it.
