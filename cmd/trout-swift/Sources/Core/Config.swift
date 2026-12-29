@@ -234,7 +234,7 @@ struct Config: Codable, Equatable {
     var codingURL: String = "http://127.0.0.1:8083/v1"
     var codingAPIKey: String = "inferrax"
     var codingReasoningEffort: String = "low"
-    var codingContextTokens: Int = 18000
+    var codingContextTokens: Int = 22000
     var worktreeEnabled: Bool = true
     var mxcBinary: String = ""
 

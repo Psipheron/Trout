@@ -234,6 +234,11 @@ final class LLMClient {
                         config: config, raw: raw, trigger: trigger, tailBudget: max(400, contextBudget * 2 / 5)
                     ) {
                         raw = compacted
+                        // Compaction intentionally drops old tool results. A model
+                        // re-reading a file or re-running a search afterwards is
+                        // recovering context, not looping, so reset the duplicate
+                        // tool-call detector with the new compacted history.
+                        tracker.removeAll()
                         compactCount += 1
                     } else {
                         compactCount += 1
@@ -614,6 +619,8 @@ final class LLMClient {
         - important code symbols, edits made, and key excerpts/decisions,
         - commands run and their important results/failures,
         - current progress and the exact next steps.
+        If a file's contents are needed for upcoming work but no longer present in recent messages,
+        list its exact path (and line ranges already read) so the agent can re-read it instead of guessing.
         Do not invent facts. Do not use markdown fences. Start directly with the summary.
         """
         var summary = ""
