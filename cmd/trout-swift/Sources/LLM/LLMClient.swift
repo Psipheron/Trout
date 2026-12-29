@@ -127,7 +127,9 @@ final class LLMClient {
         reasoningEffort: String? = nil,
         shouldStop: (@Sendable () -> Bool)? = nil,
         contextBudget: Int = 0,
-        onCompact: (@Sendable () -> Void)? = nil
+        onCompact: (@Sendable () -> Void)? = nil,
+        onTextDelta: (@Sendable (String) -> Void)? = nil,
+        onReasoningDelta: (@Sendable (String) -> Void)? = nil
     ) async throws -> String {
         if config.provider != "local" && config.apiKey.isEmpty {
             throw LLMError.missingKey(config.provider)
@@ -140,7 +142,8 @@ final class LLMClient {
             return try await runOpenAILoop(config: config, system: system, messages: messages, tools: tools,
                                            dispatch: dispatch, onTool: onTool, tracker: &tracker,
                                            jsonMode: jsonMode, reasoningEffort: reasoningEffort, shouldStop: shouldStop,
-                                           contextBudget: contextBudget, onCompact: onCompact)
+                                           contextBudget: contextBudget, onCompact: onCompact,
+                                           onTextDelta: onTextDelta, onReasoningDelta: onReasoningDelta)
         }
     }
 
@@ -211,7 +214,9 @@ final class LLMClient {
         reasoningEffort: String? = nil,
         shouldStop: (@Sendable () -> Bool)? = nil,
         contextBudget: Int = 0,
-        onCompact: (@Sendable () -> Void)? = nil
+        onCompact: (@Sendable () -> Void)? = nil,
+        onTextDelta: (@Sendable (String) -> Void)? = nil,
+        onReasoningDelta: (@Sendable (String) -> Void)? = nil
     ) async throws -> String {
         var raw: [[String: Any]] = [["role": "system", "content": system]]
         raw.append(contentsOf: messages.map { ["role": $0.role, "content": $0.content] })
@@ -238,13 +243,15 @@ final class LLMClient {
             let response: LLMResponse
             do {
                 response = try await openAIRequest(config: config, messages: raw, tools: tools, rawMessages: nil,
-                                                   jsonMode: useJsonMode, reasoningEffort: effort)
+                                                   jsonMode: useJsonMode, reasoningEffort: effort,
+                                                   onTextDelta: onTextDelta, onReasoningDelta: onReasoningDelta)
             } catch LLMError.http(let code, let message) where code == 400 && (useJsonMode || effort != nil) {
                 _ = message
                 useJsonMode = false
                 effort = nil
                 response = try await openAIRequest(config: config, messages: raw, tools: tools, rawMessages: nil,
-                                                   jsonMode: false, reasoningEffort: nil)
+                                                   jsonMode: false, reasoningEffort: nil,
+                                                   onTextDelta: onTextDelta, onReasoningDelta: onReasoningDelta)
             }
             var assistant: [String: Any] = ["role": "assistant"]
             assistant["content"] = response.text.isEmpty ? NSNull() : response.text
@@ -346,7 +353,9 @@ final class LLMClient {
 
     private func openAIRequest(
         config: Config, messages: [[String: Any]], tools: [ToolSpec]?,
-        rawMessages: [[String: Any]]?, jsonMode: Bool = false, reasoningEffort: String? = nil
+        rawMessages: [[String: Any]]?, jsonMode: Bool = false, reasoningEffort: String? = nil,
+        onTextDelta: (@Sendable (String) -> Void)? = nil,
+        onReasoningDelta: (@Sendable (String) -> Void)? = nil
     ) async throws -> LLMResponse {
         var body: [String: Any] = [
             "model": config.model,
@@ -366,6 +375,10 @@ final class LLMClient {
         if config.provider == "local" {
             // Inferrax reserves batch slots for priority requests (Trout conductor).
             headers["X-Inferrax-Priority"] = "high"
+        }
+        if onTextDelta != nil || onReasoningDelta != nil {
+            return try await openAIStreamRequest(config: config, body: body, headers: headers,
+                                                  onTextDelta: onTextDelta, onReasoningDelta: onReasoningDelta)
         }
         let data = try await post(url: openAIBaseURL(config) + "/chat/completions", body: body,
                                   headers: headers,
@@ -394,6 +407,111 @@ final class LLMClient {
             }
         }
         let finish = choice["finish_reason"] as? String ?? ""
+        return LLMResponse(text: text, toolUses: uses, stopReason: finish)
+    }
+
+    private func openAIStreamRequest(
+        config: Config, body baseBody: [String: Any], headers: [String: String],
+        onTextDelta: (@Sendable (String) -> Void)?,
+        onReasoningDelta: (@Sendable (String) -> Void)?
+    ) async throws -> LLMResponse {
+        var body = baseBody
+        body["stream"] = true
+        var request = URLRequest(url: URL(string: openAIBaseURL(config) + "/chat/completions")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 300
+        for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw LLMError.parse("\(config.provider): invalid streaming response")
+        }
+        if http.statusCode != 200 {
+            var data = Data()
+            var count = 0
+            do {
+                for try await byte in bytes {
+                    data.append(byte)
+                    count += 1
+                    if count >= 65536 { break }
+                }
+            } catch {}
+            let raw = String(decoding: data, as: UTF8.self)
+            var message = raw
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let err = obj["error"] as? [String: Any], let msg = err["message"] as? String {
+                message = msg
+            }
+            throw LLMError.http(http.statusCode, message.isEmpty ? "HTTP \(http.statusCode)" : message)
+        }
+        var text = ""
+        var reasoning = ""
+        var finish = ""
+        var streamError: String?
+        struct PartialCall { var id = ""; var name = ""; var args = "" }
+        var calls: [Int: PartialCall] = [:]
+        func handlePayload(_ payload: String) {
+            let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed == "[DONE]" { return }
+            guard let data = trimmed.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            if let err = obj["error"] as? [String: Any], let msg = err["message"] as? String {
+                streamError = msg
+                return
+            }
+            guard let choices = obj["choices"] as? [[String: Any]], let choice = choices.first else { return }
+            if let fr = choice["finish_reason"] as? String, !fr.isEmpty { finish = fr }
+            guard let delta = choice["delta"] as? [String: Any] else { return }
+            if let chunk = delta["content"] as? String, !chunk.isEmpty {
+                text += chunk
+                onTextDelta?(chunk)
+            }
+            if let chunk = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String), !chunk.isEmpty {
+                reasoning += chunk
+                onReasoningDelta?(chunk)
+            }
+            if let toolDeltas = delta["tool_calls"] as? [[String: Any]] {
+                for td in toolDeltas {
+                    let idx = (td["index"] as? NSNumber)?.intValue ?? (td["index"] as? Int) ?? 0
+                    var pc = calls[idx] ?? PartialCall()
+                    if let id = td["id"] as? String, !id.isEmpty { pc.id = id }
+                    if let fn = td["function"] as? [String: Any] {
+                        if let name = fn["name"] as? String, !name.isEmpty { pc.name += name }
+                        if let args = fn["arguments"] as? String { pc.args += args }
+                    }
+                    calls[idx] = pc
+                }
+            }
+        }
+        var sawDone = false
+        do {
+            for try await line in bytes.lines {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || trimmed.hasPrefix(":") || trimmed.hasPrefix("event:") { continue }
+                if trimmed.hasPrefix("data:") {
+                    let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                    if payload == "[DONE]" { sawDone = true; break }
+                    handlePayload(payload)
+                }
+            }
+        } catch {
+            if text.isEmpty && calls.isEmpty {
+                throw error
+            }
+        }
+        _ = sawDone
+        if let streamError, text.isEmpty, calls.isEmpty {
+            throw LLMError.provider("\(config.provider): \(streamError)")
+        }
+        var uses: [LLMToolUse] = []
+        for idx in calls.keys.sorted() {
+            guard let pc = calls[idx], !pc.name.isEmpty else { continue }
+            let argsString = pc.args.isEmpty ? "{}" : pc.args
+            let argsObj = (try? JSONSerialization.jsonObject(with: Data(argsString.utf8))) ?? [:]
+            uses.append(LLMToolUse(id: pc.id.isEmpty ? UUID().uuidString : pc.id,
+                                   name: pc.name, input: normalizeInput(argsObj)))
+        }
+        let _ = reasoning
         return LLMResponse(text: text, toolUses: uses, stopReason: finish)
     }
 

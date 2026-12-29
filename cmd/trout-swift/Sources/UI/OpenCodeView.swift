@@ -35,10 +35,16 @@ final class OpenCodeSessionCard: CardView {
             icon.widthAnchor.constraint(equalToConstant: 17),
             icon.heightAnchor.constraint(equalToConstant: 17),
         ])
-        let title = makeLabel("OpenCode session", font: Theme.font(13.5, .semibold), color: Theme.text)
+        let isNative = task.opencodeSession == "native"
+        let title = makeLabel(isNative ? "Native coding agent" : "OpenCode session", font: Theme.font(13.5, .semibold), color: Theme.text)
         let shortSession = task.opencodeSession.count > 22 ? String(task.opencodeSession.prefix(22)) + "…" : task.opencodeSession
         let projectName = project.isEmpty ? "workspace" : URL(fileURLWithPath: project).lastPathComponent
-        let subText = task.worktreePath.isEmpty ? "\(projectName) · \(shortSession)" : "\(projectName) · worktree · \(shortSession)"
+        let subText: String
+        if isNative {
+            subText = task.worktreePath.isEmpty ? "\(projectName) · native Swift backend" : "\(projectName) · worktree · native Swift backend"
+        } else {
+            subText = task.worktreePath.isEmpty ? "\(projectName) · \(shortSession)" : "\(projectName) · worktree · \(shortSession)"
+        }
         let sub = makeLabel(subText, font: Theme.font(11, .regular, mono: true), color: Theme.textMuted)
         sub.lineBreakMode = .byTruncatingMiddle
         let titleCol = makeVStack(spacing: 2, views: [title, sub])
@@ -124,12 +130,12 @@ final class OpenCodeSessionCard: CardView {
             i += 1
         }
 
-        if task.processing {
+        if task.processing && !isNative {
             let live = OpenCodeLiveRow(activity: task.currentActivity, seed: task.id)
             body.addArrangedSubview(live)
             live.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true
         } else if records.isEmpty {
-            let empty = makeLabel("No OpenCode events yet.", font: Theme.font(12), color: Theme.textMuted)
+            let empty = makeLabel(isNative ? "No coding events yet." : "No OpenCode events yet.", font: Theme.font(12), color: Theme.textMuted)
             body.addArrangedSubview(empty)
         }
     }

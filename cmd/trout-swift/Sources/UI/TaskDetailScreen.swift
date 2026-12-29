@@ -16,6 +16,8 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
     private let sendButton: ButtonView
     private var lastTaskSig = ""
     private var lastCommentsCount = -1
+    private var liveAgentView: NativeAgentLiveView?
+    private var observers: [NSObjectProtocol] = []
 
     override var isFlipped: Bool { true }
 
@@ -28,6 +30,16 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
+        observers.append(NotificationCenter.default.addObserver(forName: .troutNativeAgentLive, object: nil, queue: .main) { [weak self] note in
+            guard let self else { return }
+            if let id = note.object as? String, id != self.taskID { return }
+            self.updateLiveAgent()
+        })
+        observers.append(NotificationCenter.default.addObserver(forName: .troutNativeAgentStore, object: nil, queue: .main) { [weak self] note in
+            guard let self else { return }
+            if let id = note.object as? String, id != self.taskID { return }
+            self.refresh()
+        })
 
         headerContainer.translatesAutoresizingMaskIntoConstraints = false
         addSubview(headerContainer)
@@ -141,6 +153,10 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        for o in observers { NotificationCenter.default.removeObserver(o) }
+    }
 
     // MARK: - Composer
 
@@ -333,8 +349,13 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
             icon.heightAnchor.constraint(equalToConstant: 15),
         ])
         let title = makeLabel("Sandboxed git worktree", font: Theme.font(12.5, .semibold), color: Theme.text)
-        let sandboxLabel = GitWorktreeManager.mxcPath(custom: model.config.mxcBinary) != nil ? "MXC sandbox" : "worktree isolation"
-        let sub = makeLabel("\(task.worktreeBranch) · from \(task.worktreeBaseBranch.isEmpty ? "HEAD" : task.worktreeBaseBranch) · \(sandboxLabel)",
+        let isNative = task.opencodeSession == "native"
+        let sandboxLabel = isNative ? "native worktree isolation" : (GitWorktreeManager.mxcPath(custom: model.config.mxcBinary) != nil ? "MXC sandbox" : "worktree isolation")
+        var changeNote = ""
+        if !task.processing, let info = WorktreeInfo(task: task), let changed = try? GitWorktreeManager.changedPaths(info), !changed.isEmpty {
+            changeNote = " · \(changed.count) changed"
+        }
+        let sub = makeLabel("\(task.worktreeBranch) · from \(task.worktreeBaseBranch.isEmpty ? "HEAD" : task.worktreeBaseBranch) · \(sandboxLabel)\(changeNote)",
                             font: Theme.font(11, .regular, mono: true), color: Theme.textMuted)
         sub.lineBreakMode = .byTruncatingMiddle
         sub.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -349,10 +370,10 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
                 self?.model.openWorktreeDiff(taskID: task.id)
             })
             trailing.append(ButtonView(title: "Apply", icon: "checkmark", style: .soft) { [weak self] in
-                self?.model.applyWorktree(taskID: task.id)
+                self?.confirmApplyWorktree(taskID: task.id)
             })
             trailing.append(ButtonView(title: "Discard", icon: "xmark", style: .danger) { [weak self] in
-                self?.model.discardWorktree(taskID: task.id)
+                self?.confirmDiscardWorktree(taskID: task.id)
             })
         }
         let row = makeHStack(spacing: 10, views: [iconBG, col, spacer()] + trailing)
@@ -360,10 +381,36 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         return card
     }
 
+    private func confirmApplyWorktree(taskID: String) {
+        guard let task else { return }
+        let alert = NSAlert()
+        alert.messageText = "Apply worktree changes?"
+        alert.informativeText = "This commits the worktree changes on \(task.worktreeBranch.isEmpty ? "the task branch" : task.worktreeBranch) and merges them into the base branch."
+        alert.addButton(withTitle: "Apply & Merge")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            model.applyWorktree(taskID: taskID)
+        }
+    }
+
+    private func confirmDiscardWorktree(taskID: String) {
+        guard let task else { return }
+        let alert = NSAlert()
+        alert.messageText = "Discard worktree changes?"
+        alert.informativeText = "All uncommitted changes for \(task.title) and its task branch will be permanently removed."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Discard")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            model.discardWorktree(taskID: taskID)
+        }
+    }
+
     private func makeActivityBanner(task: Task) -> NSView {
         let card = CardView(radius: 13, fill: Theme.accentSoft, border: Theme.accent.withAlphaComponent(0.24), shadow: false)
         let plasma = RadialPlasmaView(seedString: task.id, size: 58)
-        let t1 = makeLabel(task.opencodeSession.isEmpty ? "Agent running" : "OpenCode is working",
+        let native = task.opencodeSession == "native"
+        let t1 = makeLabel(native ? "Native agent is working" : (task.opencodeSession.isEmpty ? "Agent running" : "OpenCode is working"),
                            font: Theme.font(13.5, .semibold), color: Theme.accent)
         let t2 = makeLabel(task.currentActivity.isEmpty ? "Working through the task…" : task.currentActivity,
                            font: Theme.font(12.5), color: Theme.textSecondary)
@@ -385,10 +432,18 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
     private func rebuildThread(task: Task) {
         clearSubviews(threadStack)
         let ocRecords = task.isCodingTask ? OpenCodeStore.load(taskID: task.id) : []
-        if !ocRecords.isEmpty {
+        liveAgentView = nil
+        if !ocRecords.isEmpty || task.opencodeSession == "native" {
             let card = OpenCodeSessionCard(task: task, records: ocRecords, model: model)
             threadStack.addArrangedSubview(card)
             card.widthAnchor.constraint(equalTo: threadStack.widthAnchor).isActive = true
+            if task.processing && task.opencodeSession == "native" {
+                let live = NativeAgentLiveView(taskID: task.id)
+                live.update(NativeAgentLiveStore.snapshot(task.id))
+                threadStack.addArrangedSubview(live)
+                live.widthAnchor.constraint(equalTo: threadStack.widthAnchor).isActive = true
+                liveAgentView = live
+            }
         } else if task.comments.isEmpty {
             let icon = makeSymbolView("text.bubble", size: 24, weight: .light, color: Theme.textFaint)
             let t1 = makeLabel("No comments yet", font: Theme.font(13.5, .medium), color: Theme.textSecondary, alignment: .center)
@@ -412,6 +467,21 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
             lastCommentsCount = count
             DispatchQueue.main.async { [weak self] in self?.scrollToBottom(animated: true) }
         } else {
+            DispatchQueue.main.async { [weak self] in self?.scrollToBottom(animated: false) }
+        }
+    }
+
+    private func updateLiveAgent() {
+        guard let task else { return }
+        if liveAgentView == nil && task.processing && task.opencodeSession == "native" && NativeAgentLiveStore.snapshot(task.id) != nil {
+            refresh()
+            return
+        }
+        guard let live = liveAgentView else { return }
+        let clip = scrollView.contentView.bounds
+        let nearBottom = clip.maxY >= docView.bounds.height - 100
+        live.update(NativeAgentLiveStore.snapshot(task.id))
+        if nearBottom {
             DispatchQueue.main.async { [weak self] in self?.scrollToBottom(animated: false) }
         }
     }
@@ -866,5 +936,81 @@ final class DraftCardView: CardView {
         l.widthAnchor.constraint(equalToConstant: 48).isActive = true
         let v = makeLabel(value, font: Theme.font(12), color: Theme.text)
         return makeHStack(spacing: 6, views: [l, v, spacer()])
+    }
+}
+
+// MARK: - Native agent live stream
+
+final class NativeAgentLiveView: CardView {
+    private let reasoningLabel = makeLabel("", font: Theme.font(11.5), color: Theme.textSecondary, lines: 0)
+    private let streamLabel = makeLabel("", font: Theme.font(11.5, .regular, mono: true), color: Theme.text, lines: 0)
+    private let statusLabel = makeLabel("Waiting for model…", font: Theme.font(11.5, .medium), color: Theme.accent)
+    private let streamBox = CardView(radius: 9, fill: Theme.surface, border: Theme.border, shadow: false)
+    private let reasoningBox = CardView(radius: 9, fill: Theme.surfaceMuted, border: Theme.border, shadow: false)
+    private let plasma: RadialPlasmaView
+
+    init(taskID: String) {
+        plasma = RadialPlasmaView(seedString: taskID + "-native-live", size: 20)
+        super.init(radius: 13, fill: Theme.glassStrong, border: Theme.accent.withAlphaComponent(0.24), shadow: true)
+        let title = makeLabel("Live output", font: Theme.font(12.5, .semibold), color: Theme.accent)
+        let livePill = PillView(text: "streaming", icon: "waveform", tint: Theme.accent, background: Theme.accentSoft, size: 10)
+        let header = makeHStack(spacing: 8, views: [plasma, title, spacer(), livePill])
+        reasoningLabel.cell?.lineBreakMode = .byCharWrapping
+        reasoningLabel.cell?.wraps = true
+        streamLabel.cell?.lineBreakMode = .byCharWrapping
+        streamLabel.cell?.wraps = true
+        reasoningLabel.isSelectable = true
+        streamLabel.isSelectable = true
+        reasoningLabel.pin(to: reasoningBox, insets: NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10))
+        streamLabel.pin(to: streamBox, insets: NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10))
+        let stack = makeVStack(spacing: 8, views: [header, statusLabel, reasoningBox, streamBox])
+        stack.pin(to: self, insets: NSEdgeInsets(top: 11, left: 12, bottom: 12, right: 12))
+        header.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        reasoningBox.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        streamBox.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        reasoningBox.isHidden = true
+        streamBox.isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func tail(_ s: String, _ max: Int) -> String {
+        if s.count <= max { return s }
+        return "…" + String(s.suffix(max))
+    }
+
+    func update(_ snap: NativeAgentLiveSnapshot?) {
+        guard let snap else {
+            statusLabel.stringValue = "Waiting for model…"
+            reasoningBox.isHidden = true
+            streamBox.isHidden = true
+            return
+        }
+        if let tool = snap.toolName, !tool.isEmpty {
+            let summary = snap.toolSummary ?? ""
+            statusLabel.stringValue = "Running \(tool)\(summary.isEmpty ? "" : " · \(summary)")…"
+            streamLabel.stringValue = "Preparing tool call and waiting for result…"
+            streamBox.isHidden = false
+            reasoningBox.isHidden = true
+            return
+        }
+        let reasoning = tail(snap.reasoning.trimmingCharacters(in: .whitespacesAndNewlines), 900)
+        let text = tail(snap.text.trimmingCharacters(in: .whitespacesAndNewlines), 1800)
+        if !reasoning.isEmpty {
+            reasoningLabel.stringValue = "Thinking\n" + reasoning
+            reasoningBox.isHidden = false
+        } else {
+            reasoningBox.isHidden = true
+        }
+        if !text.isEmpty {
+            streamLabel.stringValue = text
+            streamBox.isHidden = false
+        } else {
+            streamLabel.stringValue = reasoning.isEmpty ? "Waiting for model tokens…" : ""
+            streamBox.isHidden = reasoning.isEmpty ? false : true
+        }
+        statusLabel.stringValue = reasoning.isEmpty && text.isEmpty ? "Waiting for model…" : "Receiving tokens…"
+        needsLayout = true
+        superview?.needsLayout = true
     }
 }

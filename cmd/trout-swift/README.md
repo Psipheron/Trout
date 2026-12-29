@@ -477,6 +477,15 @@ Generated cache artifacts (`__pycache__`, `.pyc`, `.pytest_cache`, etc.) are
 excluded from worktree review. Stop (task header or conductor) cancels the
 active command/agent loop and leaves the task in `todo`.
 
+Native tool calls and assistant commentary are written to the task's coding
+timeline as they happen (reusing the expandable tool-card UI), while streamed
+SSE tokens/reasoning appear in a live output card; once a tool call is parsed,
+the live row settles into a running tool card with output/status and the next
+stream begins. Generated artifacts are filtered from the worktree review, and
+Apply/Discard show confirmation dialogs with change counts. The header health
+pill shows Qwen/Laguna reachability and active/cc slots, with a popover for
+model, memory, DFlash acceptance, and prefix-cache telemetry.
+
 The native agent **auto-compacts** its conversation before each model call:
 when the estimated history exceeds 75% of `coding_context_tokens` (default
 18,000; configurable under **Settings → Coding agent → Context budget**), older

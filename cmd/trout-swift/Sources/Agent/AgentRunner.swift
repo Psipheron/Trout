@@ -228,7 +228,7 @@ final class AgentRunner {
             TaskStore.setProcessing(taskID, false)
             TaskStore.setActivity(taskID, "")
         }
-        _ = TaskStore.clearOpenCode(taskID)
+        TaskStore.setOpenCode(taskID, session: "native", project: project)
         let result = await NativeCodingRunner.run(
             taskID: taskID,
             taskTitle: task.title,

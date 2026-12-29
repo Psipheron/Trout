@@ -466,6 +466,7 @@ final class RunToggleView: NSView {
 
 final class HeaderBarView: NSView {
     private var signature = ""
+    private let healthPill = HealthPillView()
     override var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
@@ -490,6 +491,7 @@ final class HeaderBarView: NSView {
     }
 
     func update(model: AppModel) {
+        healthPill.update(config: model.config)
         let section = model.detailTask != nil ? "Task" : model.currentTab.name
         let unread = model.tasks.filter { $0.hasUnread }.count
         let sig = "\(section)|\(unread)|\(model.autoRunEnabled)|\(model.config.daemonMode.rawValue)"
@@ -516,7 +518,7 @@ final class HeaderBarView: NSView {
         NSLayoutConstraint.activate([divider.widthAnchor.constraint(equalToConstant: 1), divider.heightAnchor.constraint(equalToConstant: 16)])
         let sectionLabel = makeLabel(section, font: Theme.font(12.5, .medium), color: Theme.textSecondary)
 
-        var rightViews: [NSView] = []
+        var rightViews: [NSView] = [healthPill]
         if unread > 0 {
             rightViews.append(PillView(text: "\(unread) unread", icon: "circle.fill", tint: Theme.warning, background: Theme.warningSoft))
         }
@@ -536,6 +538,7 @@ final class HeaderBarView: NSView {
             stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
             brand.heightAnchor.constraint(equalToConstant: 26),
+            healthPill.heightAnchor.constraint(equalToConstant: 26),
             runToggle.heightAnchor.constraint(equalToConstant: 26),
         ])
     }

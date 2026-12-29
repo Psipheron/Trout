@@ -1,6 +1,176 @@
 import Darwin
 import Foundation
 
+extension Notification.Name {
+    static let troutNativeAgentLive = Notification.Name("trout.nativeAgent.live")
+    static let troutNativeAgentStore = Notification.Name("trout.nativeAgent.store")
+}
+
+struct NativeAgentLiveSnapshot {
+    var taskID: String
+    var reasoning: String = ""
+    var text: String = ""
+    var toolName: String?
+    var toolSummary: String?
+    var active: Bool = false
+    var updatedAt: Date = Date()
+}
+
+/// In-memory streamed deltas for the currently running native agent. Kept out
+/// of tasks.json/OpenCodeStore so token streaming does not churn disk files.
+enum NativeAgentLiveStore {
+    private static let lock = NSLock()
+    private static var states: [String: NativeAgentLiveSnapshot] = [:]
+    private static var pendingNotify = Set<String>()
+
+    static func start(_ taskID: String) {
+        lock.lock()
+        states[taskID] = NativeAgentLiveSnapshot(taskID: taskID, active: true)
+        lock.unlock()
+        scheduleNotify(taskID)
+    }
+
+    static func append(_ taskID: String, text: String? = nil, reasoning: String? = nil) {
+        lock.lock()
+        var snap = states[taskID] ?? NativeAgentLiveSnapshot(taskID: taskID, active: true)
+        snap.active = true
+        snap.updatedAt = Date()
+        if let text, !text.isEmpty {
+            snap.text += text
+            if snap.text.count > 12000 { snap.text = String(snap.text.suffix(12000)) }
+        }
+        if let reasoning, !reasoning.isEmpty {
+            snap.reasoning += reasoning
+            if snap.reasoning.count > 12000 { snap.reasoning = String(snap.reasoning.suffix(12000)) }
+        }
+        states[taskID] = snap
+        lock.unlock()
+        scheduleNotify(taskID)
+    }
+
+    static func clearStream(_ taskID: String) {
+        lock.lock()
+        if var snap = states[taskID] {
+            snap.text = ""
+            snap.reasoning = ""
+            snap.updatedAt = Date()
+            states[taskID] = snap
+        }
+        lock.unlock()
+        scheduleNotify(taskID)
+    }
+
+    static func setTool(_ taskID: String, name: String, summary: String) {
+        lock.lock()
+        var snap = states[taskID] ?? NativeAgentLiveSnapshot(taskID: taskID, active: true)
+        snap.active = true
+        snap.toolName = name
+        snap.toolSummary = summary
+        snap.text = ""
+        snap.reasoning = ""
+        snap.updatedAt = Date()
+        states[taskID] = snap
+        lock.unlock()
+        scheduleNotify(taskID)
+    }
+
+    static func clearTool(_ taskID: String) {
+        lock.lock()
+        if var snap = states[taskID] {
+            snap.toolName = nil
+            snap.toolSummary = nil
+            snap.text = ""
+            snap.reasoning = ""
+            snap.updatedAt = Date()
+            states[taskID] = snap
+        }
+        lock.unlock()
+        scheduleNotify(taskID)
+    }
+
+    static func end(_ taskID: String) {
+        lock.lock()
+        states.removeValue(forKey: taskID)
+        lock.unlock()
+        scheduleNotify(taskID)
+    }
+
+    static func snapshot(_ taskID: String) -> NativeAgentLiveSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return states[taskID]
+    }
+
+    private static func scheduleNotify(_ taskID: String) {
+        lock.lock()
+        if pendingNotify.contains(taskID) {
+            lock.unlock()
+            return
+        }
+        pendingNotify.insert(taskID)
+        lock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+            lock.lock()
+            pendingNotify.remove(taskID)
+            lock.unlock()
+            NotificationCenter.default.post(name: .troutNativeAgentLive, object: taskID)
+        }
+    }
+}
+
+/// Persists native agent tool/text events into the existing coding-session
+/// timeline store so TaskDetailScreen can reuse its expandable tool cards.
+enum NativeAgentTimeline {
+    static func mappedTool(_ name: String) -> String {
+        switch name {
+        case "read_file": return "read"
+        case "write_file": return "write"
+        case "edit_file": return "edit"
+        case "list_files": return "list"
+        case "run_command": return "bash"
+        default: return name
+        }
+    }
+
+    private static func str(_ input: [String: Any], _ key: String) -> String {
+        if let s = input[key] as? String { return s }
+        if let n = input[key] as? NSNumber { return n.stringValue }
+        return ""
+    }
+
+    static func summary(tool name: String, input: [String: Any]) -> String {
+        switch name {
+        case "read_file", "write_file", "edit_file", "list_files":
+            let p = str(input, "path")
+            return p.isEmpty ? "." : p
+        case "glob":
+            return str(input, "pattern")
+        case "grep":
+            let p = str(input, "pattern")
+            let wherePath = str(input, "path")
+            return wherePath.isEmpty || wherePath == "." ? p : "\(p) in \(wherePath)"
+        case "run_command":
+            let cmd = str(input, "command")
+            return cmd.count > 90 ? String(cmd.prefix(90)) + "…" : cmd
+        default:
+            return name
+        }
+    }
+
+    static func upsert(_ taskID: String, _ record: OpenCodeRecord) {
+        OpenCodeStore.upsert(taskID: taskID, record: record)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .troutNativeAgentStore, object: taskID)
+        }
+    }
+
+    static func appendText(_ taskID: String, _ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        upsert(taskID, OpenCodeRecord(kind: "text", text: trimmed))
+    }
+}
+
 /// Native Swift coding-agent backend: one agent, direct workspace/worktree
 /// access, and built-in glob / ripgrep / read / edit / shell tools. No Node,
 /// no background daemon, no subagent spawning.
@@ -65,6 +235,11 @@ enum NativeCodingRunner {
             return RunResult(error: error.localizedDescription)
         }
         onActivity("Thinking…")
+        NativeAgentLiveStore.start(taskID)
+        OpenCodeStore.clear(taskID: taskID)
+        if let lastUser = messages.last(where: { $0.role == "user" }) {
+            NativeAgentTimeline.upsert(taskID, OpenCodeRecord(kind: "user", text: lastUser.content))
+        }
         var llm = config
         llm.provider = "local"
         llm.model = config.codingModel.trimmingCharacters(in: .whitespaces).isEmpty
@@ -85,17 +260,29 @@ enum NativeCodingRunner {
                 reasoningEffort: config.codingReasoningEffort.isEmpty ? nil : config.codingReasoningEffort,
                 shouldStop: { isCancelled(taskID) },
                 contextBudget: max(2000, config.codingContextTokens),
-                onCompact: { onActivity("Compacting context…") }
+                onCompact: {
+                    onActivity("Compacting context…")
+                    NativeAgentLiveStore.clearStream(taskID)
+                    NativeAgentTimeline.appendText(taskID, "Context compacted to keep the session within the model window.")
+                },
+                onTextDelta: { chunk in NativeAgentLiveStore.append(taskID, text: chunk) },
+                onReasoningDelta: { chunk in NativeAgentLiveStore.append(taskID, reasoning: chunk) }
             )
+            NativeAgentLiveStore.end(taskID)
             if isCancelled(taskID) {
+                NativeAgentTimeline.appendText(taskID, "Stopped.")
                 return RunResult(text: reply, files: executor.written, cancelled: true)
             }
             let clean = stripThinkBlocks(reply)
+            if !clean.isEmpty { NativeAgentTimeline.appendText(taskID, clean) }
             return RunResult(text: clean, files: executor.written)
         } catch {
+            NativeAgentLiveStore.end(taskID)
             if isCancelled(taskID) {
+                NativeAgentTimeline.appendText(taskID, "Stopped.")
                 return RunResult(text: "", files: executor.written, cancelled: true)
             }
+            NativeAgentTimeline.upsert(taskID, OpenCodeRecord(kind: "error", text: error.localizedDescription))
             return RunResult(text: "", files: executor.written, error: error.localizedDescription)
         }
     }
@@ -271,22 +458,56 @@ final class NativeCodingExecutor {
     func dispatch(_ name: String, _ input: [String: Any]) async throws -> String {
         if NativeCodingRunner.isCancelled(taskID) { throw Sandbox.err("Cancelled.") }
         onActivity(describe(name, input))
-        let result: String
-        switch name {
-        case "glob": result = try glob(pattern: str(input, "pattern"), path: str(input, "path"), limit: int(input, "limit", 80))
-        case "grep": result = try grep(pattern: str(input, "pattern"), path: str(input, "path"), include: str(input, "include"),
-                                       caseSensitive: bool(input, "case_sensitive"), maxResults: int(input, "max_results", 80))
-        case "read_file": result = try readFile(str(input, "path"), startLine: int(input, "start_line", 1), limit: int(input, "limit", 250))
-        case "edit_file": result = try editFile(str(input, "path"), oldString: str(input, "old_string"),
-                                                newString: str(input, "new_string"), replaceAll: bool(input, "replace_all"))
-        case "write_file": result = try writeFile(str(input, "path"), content: str(input, "content"))
-        case "list_files": result = try listFiles(str(input, "path"), limit: int(input, "limit", 200))
-        case "run_command": result = try runCommand(str(input, "command"), timeout: int(input, "timeout", 120))
-        default: throw Sandbox.err("unknown tool: \"\(name)\"")
+        // Streamed assistant commentary becomes a settled timeline note before
+        // the tool call card replaces the live row.
+        if let live = NativeAgentLiveStore.snapshot(taskID) {
+            let text = live.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { NativeAgentTimeline.appendText(taskID, text) }
         }
-        if NativeCodingRunner.isCancelled(taskID) { throw Sandbox.err("Cancelled.") }
-        onActivity("Thinking…")
-        return result
+        NativeAgentLiveStore.clearStream(taskID)
+        let summary = NativeAgentTimeline.summary(tool: name, input: input)
+        let inputJSON: String = {
+            if let data = try? JSONSerialization.data(withJSONObject: input, options: [.sortedKeys]),
+               let s = String(data: data, encoding: .utf8) {
+                return s.count > 6000 ? String(s.prefix(6000)) + "…" : s
+            }
+            return "{}"
+        }()
+        let rec = OpenCodeRecord(kind: "tool", tool: NativeAgentTimeline.mappedTool(name),
+                                 title: summary, status: "running", input: inputJSON, output: nil)
+        NativeAgentTimeline.upsert(taskID, rec)
+        NativeAgentLiveStore.setTool(taskID, name: name, summary: summary)
+        do {
+            let result: String
+            switch name {
+            case "glob": result = try glob(pattern: str(input, "pattern"), path: str(input, "path"), limit: int(input, "limit", 80))
+            case "grep": result = try grep(pattern: str(input, "pattern"), path: str(input, "path"), include: str(input, "include"),
+                                           caseSensitive: bool(input, "case_sensitive"), maxResults: int(input, "max_results", 80))
+            case "read_file": result = try readFile(str(input, "path"), startLine: int(input, "start_line", 1), limit: int(input, "limit", 250))
+            case "edit_file": result = try editFile(str(input, "path"), oldString: str(input, "old_string"),
+                                                    newString: str(input, "new_string"), replaceAll: bool(input, "replace_all"))
+            case "write_file": result = try writeFile(str(input, "path"), content: str(input, "content"))
+            case "list_files": result = try listFiles(str(input, "path"), limit: int(input, "limit", 200))
+            case "run_command": result = try runCommand(str(input, "command"), timeout: int(input, "timeout", 120))
+            default: throw Sandbox.err("unknown tool: \"\(name)\"")
+            }
+            if NativeCodingRunner.isCancelled(taskID) { throw Sandbox.err("Cancelled.") }
+            var done = rec
+            done.status = "completed"
+            done.output = result.count > 9000 ? String(result.prefix(9000)) + "\n… (truncated)" : result
+            NativeAgentTimeline.upsert(taskID, done)
+            NativeAgentLiveStore.clearTool(taskID)
+            onActivity("Thinking…")
+            return result
+        } catch {
+            var failed = rec
+            failed.status = "error"
+            failed.output = error.localizedDescription
+            NativeAgentTimeline.upsert(taskID, failed)
+            NativeAgentLiveStore.clearTool(taskID)
+            onActivity("Thinking…")
+            throw error
+        }
     }
 
     // MARK: - Paths
