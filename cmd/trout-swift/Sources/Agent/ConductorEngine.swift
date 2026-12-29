@@ -7,6 +7,8 @@ final class ConductorEngine {
     private var actions: [String] = []
     private var config: Config
     private let lock = NSLock()
+    private var turnCreatedTaskID: String?
+    private var turnDelegatedTaskIDs = Set<String>()
 
     init(config: Config) {
         self.config = config
@@ -15,7 +17,11 @@ final class ConductorEngine {
     func runTurn(config: Config, history: [LLMMessage], schemaInstruction: String = "",
                  jsonMode: Bool = false) async throws -> (reply: String, actions: [String]) {
         self.config = config
+        lock.lock()
         self.actions = []
+        self.turnCreatedTaskID = nil
+        self.turnDelegatedTaskIDs.removeAll()
+        lock.unlock()
         var system = buildSystemPrompt(config: config)
         if !schemaInstruction.isEmpty {
             system += "\n\n" + schemaInstruction
@@ -79,6 +85,7 @@ final class ConductorEngine {
         b += "You can call tools to inspect and change Trout: list/read/create tasks, set status, stop a running agent, send a new instruction to a task's agent, tail an agent's latest output, approve or reject sandbox changes, search the web, and fetch/crawl any URL with fetch_page. When the user gives you a URL or asks what is on a specific page, always call fetch_page with that URL (and add a query term when they ask about a specific detail). "
         b += "Only call tools when the request actually needs Trout state, actions, or web information. For simple conversation, arithmetic, or general knowledge, answer directly with no tool calls. "
         b += "Only stop an agent, redirect an agent, approve changes, reject changes, or send an email when the user explicitly asks in this turn. "
+        b += "Never create more than one task or start more than one agent for the same request. Before create_task, check the open tasks; if a matching task already exists, do not duplicate it. Use send_task_prompt at most once for a task in a turn. "
         b += "When the user asks to be told when work finishes, pass notify_on_finish true on create_task or send_task_prompt; otherwise leave it off.\n\n"
         b += "Local time: \(df.string(from: Date()))\n"
         b += "Model: \(config.provider) / \(config.model)\n"
@@ -124,6 +131,35 @@ final class ConductorEngine {
     private func bool(_ input: [String: Any], _ key: String) -> Bool {
         if let b = input[key] as? Bool { return b }
         if let n = input[key] as? NSNumber { return n.boolValue }
+        return false
+    }
+
+    private func normalizedText(_ text: String) -> String {
+        let cleaned = text.lowercased().unicodeScalars.map { scalar -> Character in
+            CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : " "
+        }
+        return String(cleaned).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    }
+
+    private func tokenSet(_ text: String) -> Set<String> {
+        Set(normalizedText(text).split(separator: " ").map(String.init))
+    }
+
+    private func isDuplicateTask(_ task: Task, title: String, description: String) -> Bool {
+        guard task.status != .done else { return false }
+        let nt = normalizedText(title)
+        let et = normalizedText(task.title)
+        if !nt.isEmpty && nt == et { return true }
+        let nd = normalizedText(description)
+        let ed = normalizedText(task.description)
+        if !nd.isEmpty && nd.count >= 12 && nd == ed { return true }
+        let a = tokenSet(title)
+        let b = tokenSet(task.title)
+        if !a.isEmpty && !b.isEmpty {
+            let inter = a.intersection(b).count
+            let union = a.union(b).count
+            if union > 0 && Double(inter) / Double(union) >= 0.8 { return true }
+        }
         return false
     }
 
@@ -195,6 +231,16 @@ final class ConductorEngine {
         let title = str(input, "title").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { throw Sandbox.err("title is required") }
         let description = str(input, "description").trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.lock()
+        let alreadyCreated = turnCreatedTaskID
+        lock.unlock()
+        if let alreadyCreated {
+            return "Already created task \(alreadyCreated) this turn; not creating another task or agent."
+        }
+        if let existing = TaskStore.load().tasks.first(where: { isDuplicateTask($0, title: title, description: description) }) {
+            record("found existing task \(existing.id) for \"\(existing.title)\"")
+            return "Task \(existing.id) already exists for this request (\"\(existing.title)\"); not creating a duplicate task or agent."
+        }
         var category = Category(raw: str(input, "category"))
         if str(input, "category").trimmingCharacters(in: .whitespaces).isEmpty { category = .pending }
         let tabName = str(input, "tab").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -234,6 +280,9 @@ final class ConductorEngine {
                 }
             }
         }
+        lock.lock()
+        turnCreatedTaskID = task.id
+        lock.unlock()
         var note = "created task \"\(title)\" (\(task.id))"
         if notify { note += ", notify on finish" }
         record(note)
@@ -275,12 +324,21 @@ final class ConductorEngine {
         let task = try lookupTask(input)
         let prompt = str(input, "prompt").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else { throw Sandbox.err("prompt is required") }
+        lock.lock()
+        let alreadyDelegated = turnDelegatedTaskIDs.contains(task.id)
+        lock.unlock()
+        if alreadyDelegated {
+            return "Already queued one instruction for task \(task.id) this turn; not starting another agent."
+        }
         guard !task.processing else {
             throw Sandbox.err("task \(task.id) is mid-run; stop it first, then send the new instruction")
         }
         if bool(input, "notify_on_finish") { _ = TaskStore.setNotifyOnFinish(task.id, true) }
         _ = TaskStore.setStatus(task.id, .todo)
         _ = TaskStore.addComment(taskID: task.id, author: "user", body: prompt)
+        lock.lock()
+        turnDelegatedTaskIDs.insert(task.id)
+        lock.unlock()
         record("queued an instruction for \(task.title)")
         return "Queued the instruction for \"\(task.title)\"."
     }
@@ -370,7 +428,7 @@ final class ConductorEngine {
                         "query": p("string", "Title search when the id is unknown."),
                      ], required: []),
             ToolSpec(name: "create_task",
-                     description: "Create a new Trout task. For coding work set category to coding and project_path and/or project_url when known. Otherwise the daemon will classify it. Set tab to a custom tab name or id to place it there. Set notify_on_finish when the user asks to be told out loud that the work is done.",
+                     description: "Create one new Trout task. Never create duplicates or more than one task for the same request; check list_tasks first. For coding work set category to coding and project_path and/or project_url when known. Otherwise the daemon will classify it. Set tab to a custom tab name or id to place it there. Set notify_on_finish when the user asks to be told out loud that the work is done.",
                      properties: [
                         "title": p("string", "Short task title."),
                         "description": p("string", "What should be done."),
@@ -394,7 +452,7 @@ final class ConductorEngine {
                         "query": p("string", "Title search when the id is unknown."),
                      ], required: []),
             ToolSpec(name: "send_task_prompt",
-                     description: "Send a new instruction to an existing task's agent. Only do this when the user asks to change or continue the task.",
+                     description: "Send one new instruction to an existing task's agent. Only do this when the user asks to change or continue the task; never call it more than once for the same task in a turn.",
                      properties: [
                         "id": p("string", "Task id from list_tasks."),
                         "query": p("string", "Title search when the id is unknown."),
