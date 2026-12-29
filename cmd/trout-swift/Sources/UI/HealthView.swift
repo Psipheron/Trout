@@ -22,6 +22,17 @@ struct ServiceHealth {
     var draftRate: Double {
         draftVerified > 0 ? Double(draftAccepted) / Double(draftVerified) : 0
     }
+
+    /// Compact model-derived label for the header pill, e.g.
+    /// "alibaba/Qwen3.5-9B-4bit" -> "Qwen3.5", "Laguna-XS-2.1" -> "Laguna".
+    var displayName: String {
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !m.isEmpty else { return title }
+        let base = m.split(separator: "/").last.map(String.init) ?? m
+        let term = base.split(whereSeparator: { "-_: ".contains($0) }).first.map(String.init) ?? base
+        let clean = term.isEmpty ? title : term
+        return clean.count > 18 ? String(clean.prefix(17)) + "…" : clean
+    }
 }
 
 final class HealthPillView: NSView {
@@ -187,11 +198,12 @@ final class HealthPillView: NSView {
 
     private func refreshUI() {
         func label(_ h: ServiceHealth) -> String {
+            let name = h.displayName
             if h.reachable {
                 let cc = h.concurrency > 0 ? "/\(h.concurrency)" : ""
-                return "\(h.title) \(h.active)\(cc)"
+                return "\(name) \(h.active)\(cc)"
             }
-            return "\(h.title) off"
+            return "\(name) off"
         }
         qwenLabel.stringValue = label(qwen)
         lagunaLabel.stringValue = label(laguna)
@@ -309,7 +321,7 @@ final class HealthPillView: NSView {
         dot.layer?.cornerRadius = 4
         dot.layer?.backgroundColor = (h.reachable ? Theme.success : Theme.danger).cgColor
         NSLayoutConstraint.activate([dot.widthAnchor.constraint(equalToConstant: 8), dot.heightAnchor.constraint(equalToConstant: 8)])
-        let title = makeLabel(h.title, font: Theme.font(12.5, .semibold), color: Theme.text)
+        let title = makeLabel(h.displayName, font: Theme.font(12.5, .semibold), color: Theme.text)
         let status = makeLabel(h.reachable ? "online" : "offline", font: Theme.font(10.5, .semibold),
                                color: h.reachable ? Theme.success : Theme.danger)
         let top = makeHStack(spacing: 7, views: [dot, title, status, spacer()])
@@ -340,8 +352,8 @@ final class HealthPillView: NSView {
 
     private static func diagnostics(_ q: ServiceHealth, _ l: ServiceHealth) -> String {
         func line(_ h: ServiceHealth) -> String {
-            if !h.reachable { return "\(h.title): offline at \(h.baseURL) \(h.error)" }
-            return "\(h.title): \(h.model) | active \(h.active)/\(h.concurrency) | total \(h.totalRequests) | \(String(format: "%.1f", h.memoryGiB)) GiB | draft \(h.draftEnabled) \(h.draftAccepted)/\(h.draftVerified) \(h.draftFormat) | cache hits \(h.cacheHits) entries \(h.cacheEntries)/\(h.cacheCapacity)"
+            if !h.reachable { return "\(h.displayName): offline at \(h.baseURL) \(h.error)" }
+            return "\(h.displayName): \(h.model) | active \(h.active)/\(h.concurrency) | total \(h.totalRequests) | \(String(format: "%.1f", h.memoryGiB)) GiB | draft \(h.draftEnabled) \(h.draftAccepted)/\(h.draftVerified) \(h.draftFormat) | cache hits \(h.cacheHits) entries \(h.cacheEntries)/\(h.cacheCapacity)"
         }
         return line(q) + "\n" + line(l)
     }
