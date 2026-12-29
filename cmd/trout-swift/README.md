@@ -173,12 +173,12 @@ model**:
 1. **Conductor — Qwen 3.5 (`Qwen3.5-9B-4bit`)** via Inferrax at
    `http://127.0.0.1:8082/v1` (`api_key: inferrax`; configured in Settings →
    Conductor / primary model). It has the Trout tools and handles normal
-   requests. Served with `--effort low --kv-cache int8 --max-model-len 131k`.
+   requests. Served with `--effort off --kv-cache fp16 --max-model-len 32k --cc 4 --prefix-cache-entries 2`.
 2. **Glimmer 30B (`Muse-Glimmer-1.5-30B-MLX-4bit`)** via Inferrax at
    `http://127.0.0.1:8081/v1`. Triggered when Qwen 3.5 errors, returns
    invalid schema (after one repair attempt), or explicitly returns
    `status: "escalate"` with a structured handoff. Also gets a DFlash2
-   speculative-decoding assistant model (`--effort medium`).
+   speculative-decoding assistant model (`--effort low`).
 3. **DeepSeek (`deepseek-v4.1-flash`)** via Ollama Cloud's OpenAI-compatible
    endpoint `https://ollama.com/v1` (`OLLAMA_API_KEY` / `DEEPSEEK_API_KEY`).
    Final fallback when Glimmer is still stuck, errors, or escalates. DeepSeek
@@ -229,6 +229,24 @@ Downloaded with aria2c (see `scripts/download-muse-glimmer.py`) into
 The original `meta-models/Muse-Glimmer-1.5-30B` BF16 repo is ~60 GB and is not
 practical on a 48 GB Mac; the 4-bit MLX checkpoint is the right fit.
 
+### Laguna XS 2.1 download (native Inferrax)
+
+Downloaded with the generic `scripts/download-hf-mlx.py` helper into
+`~/.omlx/models/`:
+
+- `Laguna-XS-2.1-4bit` — `mlx-community/Laguna-XS-2.1-4bit`
+  (~17.5 GiB on disk, 40 layers, hidden 2048, 10 full + 30 sliding-window
+  attention layers, 256 routed experts top-8 + shared expert, vocab 100352,
+  4-bit affine g64 weights with 8-bit g64 router gates).
+
+It runs **natively in Inferrax** (no MLX/oMLX at inference time): the local
+patch adds `src/laguna.rs`, Laguna Metal ops, FP16 KV caches, and a native
+`laguna` chat template / poolside_v1 tool+reasoning parser for OpenAI and
+Anthropic endpoints. Thinking follows the template's boolean switch:
+non-`off` effort levels emit ` thinking`, `off` jumps straight to the answer.
+Prefix-state export/cloning is not implemented yet, so the serving script keeps
+`--prefix-cache-entries 0` and disables the disk KV cache.
+
 ### Inferrax viability
 
 Assessed and tested on this machine (Apple M5 Pro, 16-core GPU, 48 GiB unified
@@ -236,8 +254,9 @@ memory, macOS 27.3.1, Metal 4/4.1, Rust 1.101):
 
 - `cargo build --release --locked` succeeded from the repo in ~18 s; the
   resulting `inferrax 0.1.1` binary was installed at `~/.local/bin/inferrax`.
-- It natively implements both architectures we need (`qwen3_5*` and
-  `muse_glimmer*`), OpenAI + Anthropic APIs, and DFlash2 speculative decoding.
+- It natively implements the architectures we need (`qwen3_5*`,
+  `muse_glimmer*`, and now Laguna XS 2.1 via the local patch), OpenAI +
+  Anthropic APIs, and DFlash2 speculative decoding.
 - `inferrax serve` mounted `Muse-Glimmer-1.5-30B-MLX-4bit` + its DFlash2
   assistant with `--kv-cache int8 --max-model-len 131k` at ~15–17.5 GiB
   footprint (DFlash2 active), and answered strict-JSON chat completions
@@ -249,17 +268,22 @@ memory, macOS 27.3.1, Metal 4/4.1, Rust 1.101):
   Max) and its HTTP server has no built-in auth — keep it bound to
   `127.0.0.1`. It is inference-only (no model training).
 
-### Serving both models with Inferrax
+### Serving local models with Inferrax
 
-Inferrax serves one Qwen 3.5 and one Glimmer 30B. Conductor priority uses
-reserved batch slots on the single Qwen server rather than a second model copy:
+Inferrax serves Qwen 3.5 (conductor, priority-reserved slots), Laguna XS 2.1
+(default coding model on `:8083`), and optionally Glimmer 30B. The default
+`start all` target launches **Qwen + Laguna** (~23 GiB total, fits this 48 GiB
+Mac); Glimmer remains available separately for heavy escalation. Conductor
+priority uses reserved batch slots on the single Qwen server rather than a
+second model copy:
 
 | Port | Model | Extra flags | Footprint |
 | --- | --- | --- | --- |
 | `127.0.0.1:8082` | `Qwen3.5-9B-4bit` (conductor + general) | `--effort off` `--cc 4` `--prefix-cache-entries 2` | ~4.3–7 GiB |
-| `127.0.0.1:8081` | `Muse-Glimmer-1.5-30B-MLX-4bit` (coding/escalation) | `--kv-cache int8` `--draft …assistant` `--effort medium` `--cc 1` | ~17–22 GiB |
+| `127.0.0.1:8083` | `Laguna-XS-2.1-4bit` (OpenCode/Smelt coding) | `--effort low` `--cc 1` `--kv-cache fp16` `--prefix-cache-entries 0` | ~17.5–19 GiB |
+| `127.0.0.1:8081` | `Muse-Glimmer-1.5-30B-MLX-4bit` (optional escalation) | `--kv-cache int8 --draft …assistant --effort low --cc 1` | ~17–22 GiB |
 
-Both use `--plain --max-model-len 32k --prefix-cache-disk-size 0` and expose
+All use `--plain --max-model-len 32k --prefix-cache-disk-size 0` and expose
 OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) endpoints without
 auth (any non-empty key, e.g. `inferrax`, is accepted by clients).
 
@@ -278,24 +302,44 @@ auth (any non-empty key, e.g. `inferrax`, is accepted by clients).
   title/task requests without `reasoning_effort`, and thinking there burned
   2048 tokens (~45s) and blocked queues. Trout's conductor explicitly sends
   `reasoning_effort=low` so its strict JSON/tool schema still works.
+- Laguna defaults to `--effort low` (thinking enabled via its chat template);
+  OpenCode/Smelt can pass `reasoning_effort=off` for direct answers. Its
+  experts are uploaded once into shared GPU buffers per checkpoint and reused
+  by every request decoder.
 - SSD disk KV cache is disabled by default: its snapshot exports/restores
   grew Qwen's footprint to ~15 GiB and added several GiB to Cached Files.
   Override with `INFERRAX_PREFIX_CACHE_DISK_SIZE=4g` to enable it.
 
+**Laguna speed (measured on this M5 Pro 16-core GPU, greedy decode):**
+
+- ~106 tok/s short-context decode, ~84 tok/s at ~1.2k context.
+- ~990 tok/s prefill (1,201-token prompt), ~15 s server mount.
+- ~17.5 GiB Metal footprint (~18.8 GiB process footprint); stable across
+  repeated requests.
+
+The local Laguna path uses fused Q/K RMSNorm+RoPE+FP16 KV writes, fused
+softplus head gate + FP16/x_sum prep, fused SwiGLU→x_h/x_sum, fused
+post-attention/MLP residual+RMSNorm boundaries, vectorized affine4 MoE
+encode/decode kernels, float32 MoE slot accumulation with scaled FP16 mid
+buffers (for >6e5 outlier activations), and fused greedy lm_head argmax.
+
 **Memory safety.** Inferrax reserves a full `max-model-len` KV cache per active
 request; its default of `--cc 8` with `131k` context multiplied into ~59 GiB
 peak (OOM) when OpenCode sent concurrent/long prompts. The script therefore
-pins `32k` context, `--cc 1` for Glimmer and one Qwen server at `--cc 4`
+pins `32k` context, `--cc 1` for Laguna/Glimmer and one Qwen server at `--cc 4`
 where normal clients are serialized to 1 active request (3 batch slots reserved
 for priority requests). In
 addition a local patch to the Inferrax source (saved at `scripts/patches/inferrax-local.patch`,
 applied to `~/.local/bin/inferrax`; original binary kept as
-`inferrax.orig-0.1.1`) does three things:
+`inferrax.orig-0.1.1`) does these things:
 
 - Makes Qwen3.5 actually store KV in packed **INT8** when `--kv-cache int8` is
   requested (0.1.1 mapped it to FP16 for Qwen3.5). Caveat: INT8 disables the
   NAX FP16 flash-prefill path, so cold prefill is ~3–5x slower; the script
   therefore defaults Qwen to FP16 and keeps INT8 as an opt-in.
+- Adds native **Laguna XS 2.1** support (model forward, MoE/hybrid-attention
+  Metal ops, chat template, poolside_v1 tool/reasoning parsing) with the
+  performance fusions listed above.
 - Caps Inferrax's private Metal buffer pool at 2 GiB / 32 buffers instead of
   160 exact-size buffers, preventing multi-request memory accumulation.
 - Maps model shards shared/read-only and calls `msync(MS_INVALIDATE)` when the
@@ -303,37 +347,39 @@ applied to `~/.local/bin/inferrax`; original binary kept as
   Weights already packed into Metal shared buffers stay resident, so this does
   not slow inference or reduce model availability; mmap-backed tensors fault
   back from disk on demand. Cached Files drops from ~16–17 GiB (all model
-  shards) to ~1.5 GiB while both Qwen and Glimmer remain loaded.
+  shards) to ~1.5 GiB while Qwen/Laguna remain loaded.
 
 Verified: with disk KV cache off, a 15k-token FP16-KV prompt peaks at ~7 GiB
 and Qwen settles back to ~4.8–5 GiB after requests (vs 20+ GiB before). With
-both Qwen + Glimmer loaded and idle, Cached Files settles around ~1.5–2 GiB
-and the machine has ~15–18 GiB unused RAM.
+Qwen + Laguna loaded and idle, Cached Files settles around ~1.5–2 GiB and the
+machine keeps ~15+ GiB unused RAM.
 
-Manage both with:
+Manage them with:
 
 ```bash
 cd cmd/trout-swift
-./scripts/inferrax.sh start            # default target is all: qwen + glimmer
+./scripts/inferrax.sh start            # default target all: qwen (:8082) + laguna (:8083)
 ./scripts/inferrax.sh start qwen       # :8082 Qwen3.5 (conductor + general)
-./scripts/inferrax.sh start glimmer    # :8081 ~17-22 GiB; OpenCode coding + escalation
-./scripts/inferrax.sh status all       # model, port, memory, DFlash2, requests, cc
-./scripts/inferrax.sh logs qwen        # logs in ~/.task-agent/inferrax-<name>.log
-./scripts/inferrax.sh stop glimmer     # frees ~17-22 GiB
+./scripts/inferrax.sh start laguna     # :8083 ~17.5 GiB; OpenCode/Smelt coding
+./scripts/inferrax.sh start glimmer    # :8081 ~17-22 GiB; optional escalation (don't combine with qwen+laguna)
+./scripts/inferrax.sh status all       # model, port, memory, requests, cc
+./scripts/inferrax.sh logs laguna      # logs in ~/.task-agent/inferrax-<name>.log
+./scripts/inferrax.sh stop laguna      # frees ~17.5 GiB
 ./scripts/inferrax.sh stop all
 ```
 
-PID files live at `~/.task-agent/inferrax-{qwen,glimmer}.pid`;
+PID files live at `~/.task-agent/inferrax-{qwen,laguna,glimmer}.pid`;
 `scripts/serve-glimmer.sh` is a backwards-compatible wrapper for the glimmer
 target; `start conductor`/`stop conductor` are aliases for `qwen`.
 `scripts/inferrax-env.sh` points generic OpenAI/Anthropic clients at Qwen
-`:8082` (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, …). Note: Activity Monitor's
+`:8082` (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, …) and exports
+`INFERRAX_LAGUNA_BASE_URL=http://127.0.0.1:8083/v1`. Note: Activity Monitor's
 large "Cached Files" number is mostly the memory-mapped model safetensors; it
 is reclaimable file cache, not an app leak.
 
 If you also run an interactive OpenCode TUI while Trout runs coding tasks,
-both share Glimmer's single batch slot (`--cc 1`); close the interactive TUI
-if a Trout coding task needs the full 30B slot.
+both share Laguna's single batch slot (`--cc 1`); close the interactive TUI
+if a Trout coding task needs the full slot.
 
 To rebuild the patched binary from upstream:
 
@@ -357,20 +403,23 @@ All installed harnesses are configured to recognize and use Inferrax:
   `provider: local`, `model: Qwen3.5-9B-4bit` (conductor / voice replies),
   `local_url: http://127.0.0.1:8082/v1` (priority-reserved conductor), `api_key: inferrax`;
   escalation → Glimmer `http://127.0.0.1:8081/v1` → DeepSeek;
-  `opencode_model: inferrax-glimmer/Muse-Glimmer-1.5-30B-MLX-4bit` so coding
-  tasks run on the 30B Glimmer.
+  `opencode_model: inferrax-laguna/Laguna-XS-2.1-4bit` for coding tasks
+  (Qwen remains the priority conductor; Glimmer available via
+  `inferrax-glimmer/Muse-Glimmer-1.5-30B-MLX-4bit` when running).
   `Trout --ask "…"` prints `[stage] qwen3.5` when routing through Inferrax.
 - **Smelt** (`~/.config/smelt/init.lua`): providers `inferrax`
-  (`http://127.0.0.1:8082/v1` Qwen, `Qwen3.5-9B-4bit`) and
+  (`http://127.0.0.1:8082/v1` Qwen, `Qwen3.5-9B-4bit`),
+  `inferrax-laguna` (`http://127.0.0.1:8083/v1`, `Laguna-XS-2.1-4bit`), and
   `inferrax-glimmer` (`http://127.0.0.1:8081/v1`,
-  `Muse-Glimmer-1.5-30B-MLX-4bit`), defaults to `inferrax/Qwen3.5-9B-4bit`.
+  `Muse-Glimmer-1.5-30B-MLX-4bit`); defaults to
+  `inferrax-laguna/Laguna-XS-2.1-4bit`.
 - **OpenCode** (`~/.config/opencode/opencode.json`, 0600): default coding model
-  `inferrax-glimmer/Muse-Glimmer-1.5-30B-MLX-4bit`, with
-  `small_model: inferrax/Qwen3.5-9B-4bit` for fast titles/small background
-  tasks; providers `inferrax` (Qwen `:8082`) and `inferrax-glimmer`
-  (Glimmer `:8081`) using `@ai-sdk/openai-compatible` with context 32768 /
-  output 4096 (matching the capped server). Verify with
-  `opencode models | grep inferrax`.
+  `inferrax-laguna/Laguna-XS-2.1-4bit` (Glimmer available via `--model
+  inferrax-glimmer/Muse-Glimmer-1.5-30B-MLX-4bit` when running); `small_model`
+  is `inferrax/Qwen3.5-9B-4bit`; providers `inferrax` (Qwen `:8082`),
+  `inferrax-laguna` (Laguna `:8083`), and `inferrax-glimmer` (Glimmer `:8081`)
+  using `@ai-sdk/openai-compatible` with context 32768 / output 4096
+  (matching the capped server). Verify with `opencode models | grep inferrax`.
 - Not installed on this machine: claude, codex, hermes, xerxes.
 
 ## Integrations

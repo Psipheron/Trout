@@ -40,6 +40,934 @@ index bb0d8aa..be218b5 100644
                  kept = true;
              }
          }
+diff --git a/native/ops.inc b/native/ops.inc
+index da880f6..3bc1693 100644
+--- a/native/ops.inc
++++ b/native/ops.inc
+@@ -345,6 +345,10 @@ enum {
+     OpsOpPostPreNormXh        = 38,
+     OpsOpSwigluToXh           = 39,
+     OpsOpAffine4Swiglu        = 40,
++    OpsOpQkNormRopeLaguna     = 41,
++    OpsOpSoftplusHeadGate     = 42,
++    OpsOpSoftplusPrepXh       = 43,
++    OpsOpQkNormRopeKvLaguna   = 44,
+ };
+ 
+ typedef struct {
+@@ -435,6 +439,19 @@ typedef struct {
+     float softcap;
+ } OpsAff4GreedyParams;
+ 
++typedef struct {
++    uint32_t count;
++    uint32_t nq;
++    uint32_t nk;
++    uint32_t head_dim;
++    uint32_t base_pos;
++    uint32_t rotary_dim;
++    uint32_t sliding;
++    uint32_t kv_cap;
++    float eps;
++    float mscale;
++} OpsLagunaKvParams;
++
+ typedef struct {
+     uint32_t op;
+     uint32_t flags;
+@@ -465,6 +482,7 @@ typedef struct {
+         OpsMoeRunLoraParams moe_run_lora;
+         OpsQkRopeKvParams qk_rope_kv;
+         OpsPostPreNormXhParams post_pre;
++        OpsLagunaKvParams laguna_kv;
+     } p;
+ } OpsCmd;
+ 
+@@ -631,6 +649,10 @@ typedef struct {
+     id<MTLComputePipelineState> moe_lora_w2_add;
+     id<MTLComputePipelineState> moe_gate_up_act_lora;
+     id<MTLComputePipelineState> qk_norm_rope;
++    id<MTLComputePipelineState> qk_norm_rope_laguna;
++    id<MTLComputePipelineState> softplus_head_gate;
++    id<MTLComputePipelineState> softplus_prep_xh;
++    id<MTLComputePipelineState> qk_norm_rope_kv_laguna;
+     id<MTLComputePipelineState> swiglu_mul;
+     id<MTLComputePipelineState> add_resid;
+     id<MTLComputePipelineState> conv_hist;
+@@ -699,11 +721,11 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
+         @"ops_moe_gu_mxfp8_s2", @"ops_moe_dn_mxfp8_s2", @"ops_moe_gu_mxfp8_s4", @"ops_moe_dn_mxfp8_s4", @"ops_moe_gu_mxfp8_s8", @"ops_moe_dn_mxfp8_s8", @"ops_moe_gu_mxfp8_s16", @"ops_moe_dn_mxfp8_s16",
+         @"ops_moe_slot_reduce", @"ops_moe_slot_reduce_conv",
+         @"ops_logit_softcap_greedy",
+-        @"ops_mix_rms_norm", @"ops_qk_norm_rope", @"ops_swiglu_mul", @"ops_add_resid",
++        @"ops_mix_rms_norm", @"ops_qk_norm_rope", @"ops_qk_norm_rope_laguna", @"ops_softplus_head_gate", @"ops_softplus_prep_xh", @"ops_swiglu_mul", @"ops_add_resid",
+         @"ops_conv_hist", @"ops_conv_hist_restore_batch", @"ops_tree_accept_kv_batch", @"ops_affine4_batch_head", @"ops_f32_to_f16",
+         @"ops_dspark_rnn_step", @"ops_dspark_fold_argmax", @"ops_argmax_reduce_to_tok",
+         @"ops_f32_to_half_sum",
+-        @"ops_qk_rope_kv_write", @"ops_post_pre_norm_xh", @"ops_swiglu_mul_xh",
++        @"ops_qk_rope_kv_write", @"ops_qk_norm_rope_kv_laguna", @"ops_post_pre_norm_xh", @"ops_swiglu_mul_xh",
+         @"prefill_f32_to_half_sum", @"prefill_dense_gemm",
+         @"ops_lora_a", @"ops_lora_b_add", @"ops_moe_lora_a", @"ops_moe_lora_w2_add", @"ops_moe_gate_up_act_lora"
+     };
+@@ -734,11 +756,11 @@ static EmlxOpsState *ops_ensure_pipelines(EmlxLinear *linear, char *error, size_
+         &st->moe_gu_mxfp8_s2, &st->moe_dn_mxfp8_s2, &st->moe_gu_mxfp8_s4, &st->moe_dn_mxfp8_s4, &st->moe_gu_mxfp8_s8, &st->moe_dn_mxfp8_s8, &st->moe_gu_mxfp8_s16, &st->moe_dn_mxfp8_s16,
+         &st->moe_slot_reduce, &st->moe_slot_reduce_conv,
+         &st->logit_softcap_greedy,
+-        &st->mix_rms_norm, &st->qk_norm_rope, &st->swiglu_mul, &st->add_resid,
++        &st->mix_rms_norm, &st->qk_norm_rope, &st->qk_norm_rope_laguna, &st->softplus_head_gate, &st->softplus_prep_xh, &st->swiglu_mul, &st->add_resid,
+         &st->conv_hist, &st->conv_hist_restore_batch, &st->tree_accept_kv_batch, &st->affine4_batch_head, &st->f32_to_f16,
+         &st->dspark_rnn_step, &st->dspark_fold_argmax, &st->argmax_reduce_to_tok,
+         &st->ops_f32_to_half_sum,
+-        &st->qk_rope_kv_write, &st->post_pre_norm_xh, &st->swiglu_mul_xh,
++        &st->qk_rope_kv_write, &st->qk_norm_rope_kv_laguna, &st->post_pre_norm_xh, &st->swiglu_mul_xh,
+         &st->f32_to_half_sum, &st->prefill_dense_gemm,
+         &st->lora_a, &st->lora_b_add, &st->moe_lora_a, &st->moe_lora_w2_add, &st->moe_gate_up_act_lora
+     };
+@@ -1826,6 +1848,19 @@ static void ops_hz_before_cmd(OpsHazardTracker *hz, id<MTLComputeCommandEncoder>
+             if (c->p.qk_rope.has_norm == 1u) HZ_IN(1);
+             if (c->b[2].buf) HZ_IN(2);
+             break;
++        case OpsOpQkNormRopeLaguna:
++            HZ_IN(0); HZ_OUT(0); HZ_IN(1); HZ_IN(2);
++            break;
++        case OpsOpSoftplusHeadGate:
++            HZ_IN(0); HZ_OUT(0); HZ_IN(1);
++            break;
++        case OpsOpSoftplusPrepXh:
++            HZ_IN(0); HZ_OUT(0); HZ_IN(1); HZ_OUT(2); HZ_OUT(3);
++            break;
++        case OpsOpQkNormRopeKvLaguna:
++            HZ_IN(0); HZ_OUT(0); HZ_IN(1); HZ_IN(2); HZ_IN(3); HZ_IN(4); HZ_IN(5);
++            HZ_OUT(6); HZ_OUT(7);
++            break;
+         case OpsOpSwigluMul:
+             HZ_IN(0); HZ_IN(1); HZ_OUT(2);
+             break;
+@@ -4066,6 +4101,78 @@ bool emlx_ops_execute(void *handle, const OpsCmd *cmds, size_t cmd_count,
+                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                     break;
+                 }
++                case OpsOpQkNormRopeLaguna: {
++                    id<MTLBuffer> xb = ops_buf(c->b[0]);
++                    id<MTLBuffer> gb = ops_buf(c->b[1]);
++                    id<MTLBuffer> fb = ops_buf(c->b[2]);
++                    if (!xb || !fb) OPS_FAIL(@"OpsQkNormRopeLaguna missing buffer");
++                    [enc setComputePipelineState:st->qk_norm_rope_laguna];
++                    [enc setBuffer:xb offset:c->b[0].off atIndex:0];
++                    [enc setBuffer:gb offset:c->b[1].buf ? c->b[1].off : 0 atIndex:1];
++                    [enc setBuffer:fb offset:c->b[2].off atIndex:2];
++                    [enc setBytes:&c->p.qk_rope length:sizeof(c->p.qk_rope) atIndex:3];
++                    [enc dispatchThreadgroups:MTLSizeMake(c->p.qk_rope.n_heads, c->p.qk_rope.count, 1)
++                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
++                    break;
++                }
++                case OpsOpSoftplusHeadGate: {
++                    id<MTLBuffer> xb = ops_buf(c->b[0]);
++                    id<MTLBuffer> gb = ops_buf(c->b[1]);
++                    if (!xb || !gb) OPS_FAIL(@"OpsSoftplusHeadGate missing buffer");
++                    [enc setComputePipelineState:st->softplus_head_gate];
++                    [enc setBuffer:xb offset:c->b[0].off atIndex:0];
++                    [enc setBuffer:gb offset:c->b[1].off atIndex:1];
++                    [enc setBytes:&c->p.qk_rope length:sizeof(c->p.qk_rope) atIndex:2];
++                    [enc dispatchThreadgroups:MTLSizeMake(c->p.qk_rope.n_heads, c->p.qk_rope.count, 1)
++                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
++                    break;
++                }
++                case OpsOpSoftplusPrepXh: {
++                    id<MTLBuffer> xb = ops_buf(c->b[0]);
++                    id<MTLBuffer> gb = ops_buf(c->b[1]);
++                    id<MTLBuffer> xh = ops_buf(c->b[2]);
++                    id<MTLBuffer> xs = ops_buf(c->b[3]);
++                    if (!xb || !gb || !xh || !xs) OPS_FAIL(@"OpsSoftplusPrepXh missing buffer");
++                    uint32_t ng = c->p.qk_rope.n_heads * (c->p.qk_rope.head_dim >> 6);
++                    [enc setComputePipelineState:st->softplus_prep_xh];
++                    [enc setBuffer:xb offset:c->b[0].off atIndex:0];
++                    [enc setBuffer:gb offset:c->b[1].off atIndex:1];
++                    [enc setBuffer:xh offset:c->b[2].off atIndex:2];
++                    [enc setBuffer:xs offset:c->b[3].off atIndex:3];
++                    [enc setBytes:&c->p.qk_rope length:sizeof(c->p.qk_rope) atIndex:4];
++                    [enc dispatchThreadgroups:MTLSizeMake(ng, c->p.qk_rope.count, 1)
++                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
++                    prepped_xh_buf = xh;
++                    prepped_xh_off = c->b[2].off;
++                    prepped_xs_buf = xs;
++                    prepped_xs_off = c->b[3].off;
++                    break;
++                }
++                case OpsOpQkNormRopeKvLaguna: {
++                    id<MTLBuffer> qb = ops_buf(c->b[0]);
++                    id<MTLBuffer> ki = ops_buf(c->b[1]);
++                    id<MTLBuffer> vi = ops_buf(c->b[2]);
++                    id<MTLBuffer> qg = ops_buf(c->b[3]);
++                    id<MTLBuffer> kg = ops_buf(c->b[4]);
++                    id<MTLBuffer> invf = ops_buf(c->b[5]);
++                    id<MTLBuffer> kc = ops_buf(c->b[6]);
++                    id<MTLBuffer> vc = ops_buf(c->b[7]);
++                    if (!qb || !ki || !vi || !qg || !kg || !invf || !kc || !vc)
++                        OPS_FAIL(@"OpsQkNormRopeKvLaguna missing buffer");
++                    [enc setComputePipelineState:st->qk_norm_rope_kv_laguna];
++                    [enc setBuffer:qb offset:c->b[0].off atIndex:0];
++                    [enc setBuffer:ki offset:c->b[1].off atIndex:1];
++                    [enc setBuffer:vi offset:c->b[2].off atIndex:2];
++                    [enc setBuffer:qg offset:c->b[3].off atIndex:3];
++                    [enc setBuffer:kg offset:c->b[4].off atIndex:4];
++                    [enc setBuffer:invf offset:c->b[5].off atIndex:5];
++                    [enc setBuffer:kc offset:c->b[6].off atIndex:6];
++                    [enc setBuffer:vc offset:c->b[7].off atIndex:7];
++                    [enc setBytes:&c->p.laguna_kv length:sizeof(c->p.laguna_kv) atIndex:8];
++                    [enc dispatchThreadgroups:MTLSizeMake(c->p.laguna_kv.nq + c->p.laguna_kv.nk, c->p.laguna_kv.count, 1)
++                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
++                    break;
++                }
+                 case OpsOpSwigluMul: {
+                     uint32_t n4 = c->count;
+                     [enc setComputePipelineState:st->swiglu_mul];
+diff --git a/native/ops.metal b/native/ops.metal
+index c83b292..8f9f702 100644
+--- a/native/ops.metal
++++ b/native/ops.metal
+@@ -6835,8 +6835,10 @@ kernel void ops_moe_gate_up_act(device const float *x [[buffer(0)]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+     (void)norm_sq;
++    float mid_scale = (p.pad1 != 0u) ? as_type<float>(p.pad1) : 1.0f;
+     threadgroup half x_tg[4096];
+     threadgroup float x_gsum[64];
++    threadgroup float x_hsum[128];
+     threadgroup float sm_sq[4];
+     threadgroup uint tg_top_ids[16];
+     uint slot = tgid.y;
+@@ -6931,11 +6933,13 @@ kernel void ops_moe_gate_up_act(device const float *x [[buffer(0)]],
+                 float4 v = x4[j];
+                 if (do_norm) v *= g4[j] * inv_rms;
+                 xh4[j] = half4(v);
+-                float gs = (v.x + v.y) + (v.z + v.w);
+-                gs += simd_shuffle_xor(gs, 8u);
+-                gs += simd_shuffle_xor(gs, 4u);
+-                gs += simd_shuffle_xor(gs, 2u);
+-                gs += simd_shuffle_xor(gs, 1u);
++                float hs = (v.x + v.y) + (v.z + v.w);
++                hs += simd_shuffle_xor(hs, 4u);
++                hs += simd_shuffle_xor(hs, 2u);
++                hs += simd_shuffle_xor(hs, 1u);
++                if (sub_lane == 0u) x_hsum[g * 2u] = hs;
++                if (sub_lane == 8u) x_hsum[g * 2u + 1u] = hs;
++                float gs = hs + simd_shuffle_xor(hs, 8u);
+                 if (sub_lane == 0u) x_gsum[g] = gs;
+             }
+         } else {
+@@ -7011,13 +7015,13 @@ kernel void ops_moe_gate_up_act(device const float *x [[buffer(0)]],
+         float g0 = ops_half_simd_sum(ag0) * ep.gate_scale2;
+         float u0 = ops_half_simd_sum(au0) * ep.up_scale2;
+         if (sub_lane == 0u) {
+-            mid[ulong(slot) * p.inter + r0] = half(ops_moe_act(g0, u0, p.act_mode, p.gate_cap, p.up_cap));
++            mid[ulong(slot) * p.inter + r0] = half(ops_moe_act(g0, u0, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+         }
+         if (v1) {
+             float g1 = ops_half_simd_sum(ag1) * ep.gate_scale2;
+             float u1 = ops_half_simd_sum(au1) * ep.up_scale2;
+             if (sub_lane == 0u) {
+-                mid[ulong(slot) * p.inter + r1] = half(ops_moe_act(g1, u1, p.act_mode, p.gate_cap, p.up_cap));
++                mid[ulong(slot) * p.inter + r1] = half(ops_moe_act(g1, u1, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             }
+         }
+         return;
+@@ -7127,6 +7131,60 @@ kernel void ops_moe_gate_up_act(device const float *x [[buffer(0)]],
+                     au1 = fma(float(du1), usc1, au1);
+                 }
+             }
++        } else if (use_tg && p.fmt == 2u && p.count == 1u && (cols & 1023u) == 0u) {
++            // Vectorized affine4 g64 decode path: each lane processes 32 cols (uint4 = 4 words),
++            // 32 lanes cover 1024 cols per iteration (2 iterations for hidden=2048).
++            device const uchar *gb = reinterpret_cast<device const uchar *>(ep.gate_addr);
++            device const uchar *ub = reinterpret_cast<device const uchar *>(ep.up_addr);
++            ulong wb = ulong(p.inter) * (cols >> 1);
++            ulong sb = ulong(p.inter) * (cols >> 6) * 2u;
++            uint g_st = cols >> 6;
++            uint u4_st = cols >> 5;
++            device const uint4 *gw0 = reinterpret_cast<device const uint4 *>(gb) + ulong(r0) * u4_st;
++            device const uint4 *gw1 = v1 ? (reinterpret_cast<device const uint4 *>(gb) + ulong(r1) * u4_st) : gw0;
++            device const uint4 *uw0 = reinterpret_cast<device const uint4 *>(ub) + ulong(r0) * u4_st;
++            device const uint4 *uw1 = v1 ? (reinterpret_cast<device const uint4 *>(ub) + ulong(r1) * u4_st) : uw0;
++            device const ushort *gs0 = reinterpret_cast<device const ushort *>(gb + wb) + ulong(r0) * g_st;
++            device const ushort *gs1 = v1 ? (reinterpret_cast<device const ushort *>(gb + wb) + ulong(r1) * g_st) : gs0;
++            device const ushort *gb0 = reinterpret_cast<device const ushort *>(gb + wb + sb) + ulong(r0) * g_st;
++            device const ushort *gb1 = v1 ? (reinterpret_cast<device const ushort *>(gb + wb + sb) + ulong(r1) * g_st) : gb0;
++            device const ushort *us0 = reinterpret_cast<device const ushort *>(ub + wb) + ulong(r0) * g_st;
++            device const ushort *us1 = v1 ? (reinterpret_cast<device const ushort *>(ub + wb) + ulong(r1) * g_st) : us0;
++            device const ushort *ub0 = reinterpret_cast<device const ushort *>(ub + wb + sb) + ulong(r0) * g_st;
++            device const ushort *ub1 = v1 ? (reinterpret_cast<device const ushort *>(ub + wb + sb) + ulong(r1) * g_st) : ub0;
++            uint half_lane = lane & 1u;
++            uint g_lane = lane >> 1;
++            for (uint col = 0u; col < cols; col += 1024u) {
++                uint idx4 = (col >> 5) + lane;
++                uint xb4 = (col >> 2) + lane * 8u;
++                uint gi = (col >> 6) + g_lane;
++                uint xhi = gi * 2u + half_lane;
++                half4 x0 = xh4[xb4 + 0u], x1 = xh4[xb4 + 1u], x2 = xh4[xb4 + 2u], x3 = xh4[xb4 + 3u];
++                half4 x4v = xh4[xb4 + 4u], x5 = xh4[xb4 + 5u], x6 = xh4[xb4 + 6u], x7 = xh4[xb4 + 7u];
++                #define GU_AFF4(ACC, PW, SP, BP) do { \
++                    uint4 pw = (PW); \
++                    float sc = unpack_bf16_1((SP)[gi]); \
++                    float bs = unpack_bf16_1((BP)[gi]); \
++                    half d0 = dot(half4(pw.x & 15u, (pw.x >> 4) & 15u, (pw.x >> 8) & 15u, (pw.x >> 12) & 15u), x0) \
++                            + dot(half4((pw.x >> 16) & 15u, (pw.x >> 20) & 15u, (pw.x >> 24) & 15u, pw.x >> 28), x1); \
++                    half d1 = dot(half4(pw.y & 15u, (pw.y >> 4) & 15u, (pw.y >> 8) & 15u, (pw.y >> 12) & 15u), x2) \
++                            + dot(half4((pw.y >> 16) & 15u, (pw.y >> 20) & 15u, (pw.y >> 24) & 15u, pw.y >> 28), x3); \
++                    half d2 = dot(half4(pw.z & 15u, (pw.z >> 4) & 15u, (pw.z >> 8) & 15u, (pw.z >> 12) & 15u), x4v) \
++                            + dot(half4((pw.z >> 16) & 15u, (pw.z >> 20) & 15u, (pw.z >> 24) & 15u, pw.z >> 28), x5); \
++                    half d3 = dot(half4(pw.w & 15u, (pw.w >> 4) & 15u, (pw.w >> 8) & 15u, (pw.w >> 12) & 15u), x6) \
++                            + dot(half4((pw.w >> 16) & 15u, (pw.w >> 20) & 15u, (pw.w >> 24) & 15u, pw.w >> 28), x7); \
++                    float dv = float((d0 + d1) + (d2 + d3)); \
++                    (ACC) = fma(dv, sc, (ACC)); \
++                    (ACC) = fma(x_hsum[xhi], bs, (ACC)); \
++                } while (0)
++                GU_AFF4(ag0, gw0[idx4], gs0, gb0);
++                GU_AFF4(au0, uw0[idx4], us0, ub0);
++                if (v1) {
++                    GU_AFF4(ag1, gw1[idx4], gs1, gb1);
++                    GU_AFF4(au1, uw1[idx4], us1, ub1);
++                }
++                #undef GU_AFF4
++            }
+         } else if (use_tg && (cols & 63u) == 0u) {
+             device const uchar *gb = reinterpret_cast<device const uchar *>(ep.gate_addr);
+             device const uchar *ub = reinterpret_cast<device const uchar *>(ep.up_addr);
+@@ -7173,24 +7231,24 @@ kernel void ops_moe_gate_up_act(device const float *x [[buffer(0)]],
+             device const float *xt = x + ulong(t) * cols;
+             float g0 = ops_moe_dot_row(ep.gate_addr, r0, cols, p.inter, p.fmt, xt, lane) * ep.gate_scale2;
+             float u0 = ops_moe_dot_row(ep.up_addr,   r0, cols, p.inter, p.fmt, xt, lane) * ep.up_scale2;
+-            if (lane == 0u) mid[ulong(slot) * p.inter + r0] = half(ops_moe_act(g0, u0, p.act_mode, p.gate_cap, p.up_cap));
++            if (lane == 0u) mid[ulong(slot) * p.inter + r0] = half(ops_moe_act(g0, u0, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             if (v1) {
+                 float g1 = ops_moe_dot_row(ep.gate_addr, r1, cols, p.inter, p.fmt, xt, lane) * ep.gate_scale2;
+                 float u1 = ops_moe_dot_row(ep.up_addr,   r1, cols, p.inter, p.fmt, xt, lane) * ep.up_scale2;
+-                if (lane == 0u) mid[ulong(slot) * p.inter + r1] = half(ops_moe_act(g1, u1, p.act_mode, p.gate_cap, p.up_cap));
++                if (lane == 0u) mid[ulong(slot) * p.inter + r1] = half(ops_moe_act(g1, u1, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             }
+             continue;
+         }
+         float g0 = simd_sum(ag0) * ep.gate_scale2;
+         float u0 = simd_sum(au0) * ep.up_scale2;
+         if (lane == 0u) {
+-            mid[ulong(slot) * p.inter + r0] = half(ops_moe_act(g0, u0, p.act_mode, p.gate_cap, p.up_cap));
++            mid[ulong(slot) * p.inter + r0] = half(ops_moe_act(g0, u0, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+         }
+         if (v1) {
+             float g1 = simd_sum(ag1) * ep.gate_scale2;
+             float u1 = simd_sum(au1) * ep.up_scale2;
+             if (lane == 0u) {
+-                mid[ulong(slot) * p.inter + r1] = half(ops_moe_act(g1, u1, p.act_mode, p.gate_cap, p.up_cap));
++                mid[ulong(slot) * p.inter + r1] = half(ops_moe_act(g1, u1, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             }
+         }
+     }
+@@ -7222,7 +7280,8 @@ kernel void ops_moe_down_combine_par(device const half *mid [[buffer(0)]],
+     uint eid = top_ids[slot];
+     float scale_out = top_wts[slot];
+     OpsMoePlanePtr ep = planes[eid];
+-    scale_out *= ep.down_scale2;
++    float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
++    scale_out *= ep.down_scale2 * mid_inv;
+     uint cols = p.inter;
+     device const half4 *m4 = reinterpret_cast<device const half4 *>(mid + slot * cols);
+ 
+@@ -7269,6 +7328,38 @@ kernel void ops_moe_down_combine_par(device const half *mid [[buffer(0)]],
+             partials[sub_sg * 2u + 0u][sg] = a0;
+             partials[sub_sg * 2u + 1u][sg] = a1;
+         }
++    } else if (p.count == 1u && (cols & 511u) == 0u) {
++        // Vectorized affine4 g64 decode path (cols=512): each lane processes 16 cols (uint2).
++        device const uchar *db = reinterpret_cast<device const uchar *>(ep.down_addr);
++        ulong wb = ulong(p.hidden) * (cols >> 1);
++        ulong sb = ulong(p.hidden) * (cols >> 6) * 2u;
++        uint w2_st = cols >> 4;
++        uint g_st = cols >> 6;
++        uint gi = lane >> 2;
++        device const uint2 *w0 = reinterpret_cast<device const uint2 *>(db) + ulong(r0 + 0u) * w2_st;
++        device const uint2 *w1 = (n_rows > 1u) ? (reinterpret_cast<device const uint2 *>(db) + ulong(r0 + 1u) * w2_st) : w0;
++        device const uint2 *w2 = (n_rows > 2u) ? (reinterpret_cast<device const uint2 *>(db) + ulong(r0 + 2u) * w2_st) : w0;
++        device const uint2 *w3 = (n_rows > 3u) ? (reinterpret_cast<device const uint2 *>(db) + ulong(r0 + 3u) * w2_st) : w0;
++        device const ushort *sc_all = reinterpret_cast<device const ushort *>(db + wb);
++        device const ushort *bi_all = reinterpret_cast<device const ushort *>(db + wb + sb);
++        half4 xa = m4[lane * 4u + 0u], xb = m4[lane * 4u + 1u];
++        half4 xc = m4[lane * 4u + 2u], xd = m4[lane * 4u + 3u];
++        #define DN4_AFF2(ACC, WP, RIDX) do { \
++            uint2 pw = (WP)[lane]; \
++            float sc = unpack_bf16_1(sc_all[ulong(RIDX) * g_st + gi]); \
++            float bi = unpack_bf16_1(bi_all[ulong(RIDX) * g_st + gi]); \
++            half hsc = half(sc), hbi = half(bi); \
++            half4 w0a = half4(pw.x & 15u, (pw.x >> 4) & 15u, (pw.x >> 8) & 15u, (pw.x >> 12) & 15u) * hsc + hbi; \
++            half4 w0b = half4((pw.x >> 16) & 15u, (pw.x >> 20) & 15u, (pw.x >> 24) & 15u, pw.x >> 28) * hsc + hbi; \
++            half4 w1a = half4(pw.y & 15u, (pw.y >> 4) & 15u, (pw.y >> 8) & 15u, (pw.y >> 12) & 15u) * hsc + hbi; \
++            half4 w1b = half4((pw.y >> 16) & 15u, (pw.y >> 20) & 15u, (pw.y >> 24) & 15u, pw.y >> 28) * hsc + hbi; \
++            (ACC) += float(dot(w0a, xa) + dot(w0b, xb) + dot(w1a, xc) + dot(w1b, xd)); \
++        } while (0)
++        DN4_AFF2(a0, w0, r0 + 0u);
++        if (n_rows > 1u) { DN4_AFF2(a1, w1, r0 + 1u); }
++        if (n_rows > 2u) { DN4_AFF2(a2, w2, r0 + 2u); }
++        if (n_rows > 3u) { DN4_AFF2(a3, w3, r0 + 3u); }
++        #undef DN4_AFF2
+     } else {
+         device const uchar *db = reinterpret_cast<device const uchar *>(ep.down_addr);
+         ulong wb = ulong(p.hidden) * (cols >> 1);
+@@ -7363,6 +7454,7 @@ kernel void ops_moe_down_combine(device const half *mid [[buffer(0)]],
+         uint eid = top_ids[sbase + k];
+         float wt = top_wts[sbase + k];
+         OpsMoePlanePtr ep = planes[eid];
++        float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
+         device const half4 *m4 = reinterpret_cast<device const half4 *>(mid + (sbase + k) * cols);
+         float acc = 0.0f;
+         if (p.fmt == 0u) {
+@@ -7415,7 +7507,7 @@ kernel void ops_moe_down_combine(device const half *mid [[buffer(0)]],
+                 }
+             }
+         }
+-        tot += simd_sum(acc) * (wt * ep.down_scale2);
++        tot += simd_sum(acc) * (wt * ep.down_scale2 * mid_inv);
+     }
+     if (lane == 0u) {
+         out[ulong(t) * p.hidden + row] = tot;
+@@ -7935,6 +8027,7 @@ kernel void ops_moe_grouped_gate_up(device const uchar *x_raw [[buffer(0)]],
+                                     uint2 tgid [[threadgroup_position_in_grid]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
++    float mid_scale = (p.pad1 != 0u) ? as_type<float>(p.pad1) : 1.0f;
+     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
+     if (tgid.y >= n_bkts) return;
+     uint base_row = tgid.x * 16u + sg * 4u;
+@@ -8051,11 +8144,11 @@ kernel void ops_moe_grouped_gate_up(device const uchar *x_raw [[buffer(0)]],
+             }
+             float g0v = simd_sum(ag0) * ep.gate_scale2;
+             float u0v = simd_sum(au0) * ep.up_scale2;
+-            if (lane == 0u) mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g0v, u0v, p.act_mode, p.gate_cap, p.up_cap));
++            if (lane == 0u) mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g0v, u0v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             if (v1) {
+                 float g1v = simd_sum(ag1) * ep.gate_scale2;
+                 float u1v = simd_sum(au1) * ep.up_scale2;
+-                if (lane == 0u) mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g1v, u1v, p.act_mode, p.gate_cap, p.up_cap));
++                if (lane == 0u) mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g1v, u1v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             }
+         }
+         return;
+@@ -8223,7 +8316,7 @@ kernel void ops_moe_grouped_gate_up(device const uchar *x_raw [[buffer(0)]],
+         #define GU_STORE(K, SL) do { \
+             float gv = simd_sum(ag##K) * ep.gate_scale2; \
+             float uv = simd_sum(au##K) * ep.up_scale2; \
+-            if (lane == 0u) mid[ulong(SL) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap)); \
++            if (lane == 0u) mid[ulong(SL) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale); \
+         } while (0)
+         GU_STORE(0, s0);
+         if (n > 1u) { GU_STORE(1, s1); }
+@@ -8249,6 +8342,7 @@ kernel void ops_moe_grouped_down(device const half *mid [[buffer(0)]],
+                                  uint2 tgid [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
++    float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
+     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
+     if (tgid.y >= n_bkts) return;
+     uint base_row = tgid.x * 16u + sg * 4u;
+@@ -8345,7 +8439,7 @@ kernel void ops_moe_grouped_down(device const half *mid [[buffer(0)]],
+                 if (n_rows > 3u) { uint e3 = uint(sc3[g]); a3 = fma(float(d3), (e3 == 0u) ? 5.8774718e-39f : as_type<float>(e3 << 23), a3); }
+             }
+         }
+-        float sc_out = top_wts[s0] * ep.down_scale2;
++        float sc_out = top_wts[s0] * ep.down_scale2 * mid_inv;
+         float v0 = simd_sum(a0) * sc_out;
+         float v1 = (n_rows > 1u) ? (simd_sum(a1) * sc_out) : 0.0f;
+         float v2 = (n_rows > 2u) ? (simd_sum(a2) * sc_out) : 0.0f;
+@@ -8489,7 +8583,7 @@ kernel void ops_moe_grouped_down(device const half *mid [[buffer(0)]],
+         }
+ 
+         #define DN_STORE(K, SL) do { \
+-            float v = simd_sum(a##K) * (top_wts[SL] * ep.down_scale2); \
++            float v = simd_sum(a##K) * (top_wts[SL] * ep.down_scale2 * mid_inv); \
+             if (lane == 0u) { \
+                 if (f32_out) slot_out_f[ulong(SL) * p.hidden + row] = v; \
+                 else         slot_out_h[ulong(SL) * p.hidden + row] = half(clamp(v, -65504.0f, 65504.0f)); \
+@@ -8544,6 +8638,17 @@ kernel void ops_moe_slot_reduce(device const uchar *slot_out_raw [[buffer(0)]],
+             o4[ulong(t) * h4 + d4] = sum;
+             return;
+         }
++        if (f32_in && sorted_mode) {
++            device const float4 *f4 = reinterpret_cast<device const float4 *>(slot_out_raw);
++            float4 sum = float4(0.0f);
++            for (uint k = 0u; k < p.top_k; ++k) {
++                ulong sl = sbase + k;
++                ulong pos = ulong(sorted_slots[n_slots + sl]);
++                sum += f4[pos * h4 + d4] * top_wts[sl];
++            }
++            o4[ulong(t) * h4 + d4] = sum;
++            return;
++        }
+         device const half4 *s4 = reinterpret_cast<device const half4 *>(slot_out_raw);
+         float4 sum = float4(0.0f);
+         if (sorted_mode) {
+@@ -8569,6 +8674,17 @@ kernel void ops_moe_slot_reduce(device const uchar *slot_out_raw [[buffer(0)]],
+         out[ulong(t) * p.hidden + d] = sum;
+         return;
+     }
++    if (f32_in && sorted_mode) {
++        device const float *f1 = reinterpret_cast<device const float *>(slot_out_raw);
++        float sum = 0.0f;
++        for (uint k = 0u; k < p.top_k; ++k) {
++            ulong sl = sbase + k;
++            ulong pos = ulong(sorted_slots[n_slots + sl]);
++            sum += f1[pos * p.hidden + d] * top_wts[sl];
++        }
++        out[ulong(t) * p.hidden + d] = sum;
++        return;
++    }
+     device const half *slot_out = reinterpret_cast<device const half *>(slot_out_raw);
+     float sum = 0.0f;
+     if (sorted_mode) {
+@@ -8599,6 +8715,7 @@ kernel void ops_moe_grouped_gate_up_t4(device const uchar *x_raw [[buffer(0)]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
++    float mid_scale = (p.pad1 != 0u) ? as_type<float>(p.pad1) : 1.0f;
+     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
+     if (tgid.y >= n_bkts) return;
+     OpsMoeBucket bk = buckets[tgid.y];
+@@ -8672,11 +8789,11 @@ kernel void ops_moe_grouped_gate_up_t4(device const uchar *x_raw [[buffer(0)]],
+             }
+             float g0v = ops_half_simd_sum(ag0) * ep.gate_scale2;
+             float u0v = ops_half_simd_sum(au0) * ep.up_scale2;
+-            if (sub_lane == 0u) mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g0v, u0v, p.act_mode, p.gate_cap, p.up_cap));
++            if (sub_lane == 0u) mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g0v, u0v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             if (v1) {
+                 float g1v = ops_half_simd_sum(ag1) * ep.gate_scale2;
+                 float u1v = ops_half_simd_sum(au1) * ep.up_scale2;
+-                if (sub_lane == 0u) mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g1v, u1v, p.act_mode, p.gate_cap, p.up_cap));
++                if (sub_lane == 0u) mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g1v, u1v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             }
+             return;
+         }
+@@ -8726,15 +8843,15 @@ kernel void ops_moe_grouped_gate_up_t4(device const uchar *x_raw [[buffer(0)]],
+             float g00v = ops_half_simd_sum(ag00) * ep.gate_scale2, u00v = ops_half_simd_sum(au00) * ep.up_scale2;
+             float g01v = ops_half_simd_sum(ag01) * ep.gate_scale2, u01v = ops_half_simd_sum(au01) * ep.up_scale2;
+             if (sub_lane == 0u) {
+-                mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g00v, u00v, p.act_mode, p.gate_cap, p.up_cap));
+-                mid[ulong(s1) * p.inter + r0] = half(ops_moe_act(g01v, u01v, p.act_mode, p.gate_cap, p.up_cap));
++                mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g00v, u00v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
++                mid[ulong(s1) * p.inter + r0] = half(ops_moe_act(g01v, u01v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             }
+             if (v1) {
+                 float g10v = ops_half_simd_sum(ag10) * ep.gate_scale2, u10v = ops_half_simd_sum(au10) * ep.up_scale2;
+                 float g11v = ops_half_simd_sum(ag11) * ep.gate_scale2, u11v = ops_half_simd_sum(au11) * ep.up_scale2;
+                 if (sub_lane == 0u) {
+-                    mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g10v, u10v, p.act_mode, p.gate_cap, p.up_cap));
+-                    mid[ulong(s1) * p.inter + r1] = half(ops_moe_act(g11v, u11v, p.act_mode, p.gate_cap, p.up_cap));
++                    mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g10v, u10v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
++                    mid[ulong(s1) * p.inter + r1] = half(ops_moe_act(g11v, u11v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+                 }
+             }
+             return;
+@@ -8782,7 +8899,7 @@ kernel void ops_moe_grouped_gate_up_t4(device const uchar *x_raw [[buffer(0)]],
+             #define GUT4_STORE(K) do { \
+                 float gv = ops_half_simd_sum(ag##K) * ep.gate_scale2; \
+                 float uv = ops_half_simd_sum(au##K) * ep.up_scale2; \
+-                if (sub_lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap)); \
++                if (sub_lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale); \
+             } while (0)
+             GUT4_STORE(0);
+             GUT4_STORE(1);
+@@ -8883,7 +9000,7 @@ kernel void ops_moe_grouped_gate_up_t4(device const uchar *x_raw [[buffer(0)]],
+         #define GUM_ST(K) do { \
+             float gv = simd_sum(ag##K) * ep.gate_scale2; \
+             float uv = simd_sum(au##K) * ep.up_scale2; \
+-            if (lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap)); \
++            if (lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale); \
+         } while (0)
+         GUM_ST(0);
+         if (n > 1u) { GUM_ST(1); }
+@@ -8908,6 +9025,7 @@ kernel void ops_moe_grouped_down_t4(device const half *mid [[buffer(0)]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
++    float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
+     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
+     if (tgid.y >= n_bkts) return;
+     OpsMoeBucket bk = buckets[tgid.y];
+@@ -8924,7 +9042,7 @@ kernel void ops_moe_grouped_down_t4(device const half *mid [[buffer(0)]],
+         uint s = sorted_slots[bk.start + tid];
+         s_tg[tid] = s;
+         m_tg[tid] = s * cols4;
+-        sc_tg[tid] = top_wts[s] * ep.down_scale2;
++        sc_tg[tid] = top_wts[s] * ep.down_scale2 * mid_inv;
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+@@ -9154,6 +9272,7 @@ kernel void ops_moe_grouped_gate_up_t8(device const uchar *x_raw [[buffer(0)]],
+                                        uint tid [[thread_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]],
+                                        uint sg [[simdgroup_index_in_threadgroup]]) {
++    float mid_scale = (p.pad1 != 0u) ? as_type<float>(p.pad1) : 1.0f;
+     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
+     if (tgid.y >= n_bkts) return;
+     OpsMoeBucket bk = buckets[tgid.y];
+@@ -9218,10 +9337,10 @@ kernel void ops_moe_grouped_gate_up_t8(device const uchar *x_raw [[buffer(0)]],
+                 }
+             }
+             float g0v = ops_half_simd_sum(ag0) * ep.gate_scale2, u0v = ops_half_simd_sum(au0) * ep.up_scale2;
+-            if (sub_lane == 0u) mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g0v, u0v, p.act_mode, p.gate_cap, p.up_cap));
++            if (sub_lane == 0u) mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g0v, u0v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             if (v1) {
+                 float g1v = ops_half_simd_sum(ag1) * ep.gate_scale2, u1v = ops_half_simd_sum(au1) * ep.up_scale2;
+-                if (sub_lane == 0u) mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g1v, u1v, p.act_mode, p.gate_cap, p.up_cap));
++                if (sub_lane == 0u) mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g1v, u1v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             }
+             return;
+         }
+@@ -9270,15 +9389,15 @@ kernel void ops_moe_grouped_gate_up_t8(device const uchar *x_raw [[buffer(0)]],
+             float g00v = ops_half_simd_sum(ag00) * ep.gate_scale2, u00v = ops_half_simd_sum(au00) * ep.up_scale2;
+             float g01v = ops_half_simd_sum(ag01) * ep.gate_scale2, u01v = ops_half_simd_sum(au01) * ep.up_scale2;
+             if (sub_lane == 0u) {
+-                mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g00v, u00v, p.act_mode, p.gate_cap, p.up_cap));
+-                mid[ulong(s1) * p.inter + r0] = half(ops_moe_act(g01v, u01v, p.act_mode, p.gate_cap, p.up_cap));
++                mid[ulong(s0) * p.inter + r0] = half(ops_moe_act(g00v, u00v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
++                mid[ulong(s1) * p.inter + r0] = half(ops_moe_act(g01v, u01v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             }
+             if (v1) {
+                 float g10v = ops_half_simd_sum(ag10) * ep.gate_scale2, u10v = ops_half_simd_sum(au10) * ep.up_scale2;
+                 float g11v = ops_half_simd_sum(ag11) * ep.gate_scale2, u11v = ops_half_simd_sum(au11) * ep.up_scale2;
+                 if (sub_lane == 0u) {
+-                    mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g10v, u10v, p.act_mode, p.gate_cap, p.up_cap));
+-                    mid[ulong(s1) * p.inter + r1] = half(ops_moe_act(g11v, u11v, p.act_mode, p.gate_cap, p.up_cap));
++                    mid[ulong(s0) * p.inter + r1] = half(ops_moe_act(g10v, u10v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
++                    mid[ulong(s1) * p.inter + r1] = half(ops_moe_act(g11v, u11v, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+                 }
+             }
+             return;
+@@ -9329,7 +9448,7 @@ kernel void ops_moe_grouped_gate_up_t8(device const uchar *x_raw [[buffer(0)]],
+             #define GUT8_STORE(K) do { \
+                 float gv = ops_half_simd_sum(ag##K) * ep.gate_scale2; \
+                 float uv = ops_half_simd_sum(au##K) * ep.up_scale2; \
+-                if (sub_lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap)); \
++                if (sub_lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale); \
+             } while (0)
+             GUT8_STORE(0);
+             GUT8_STORE(1);
+@@ -9450,7 +9569,7 @@ kernel void ops_moe_grouped_gate_up_t8(device const uchar *x_raw [[buffer(0)]],
+         #define GUM_ST8(K) do { \
+             float gv = simd_sum(ag##K) * ep.gate_scale2; \
+             float uv = simd_sum(au##K) * ep.up_scale2; \
+-            if (lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap)); \
++            if (lane == 0u) mid[ulong(s_tg[K]) * p.inter + row] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale); \
+         } while (0)
+         GUM_ST8(0);
+         if (n > 1u) { GUM_ST8(1); }
+@@ -9477,6 +9596,7 @@ kernel void ops_moe_grouped_down_t8(device const half *mid [[buffer(0)]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
++    float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
+     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
+     if (tgid.y >= n_bkts) return;
+     OpsMoeBucket bk = buckets[tgid.y];
+@@ -9493,7 +9613,7 @@ kernel void ops_moe_grouped_down_t8(device const half *mid [[buffer(0)]],
+         uint s = sorted_slots[bk.start + tid];
+         s_tg[tid] = s;
+         m_tg[tid] = s * cols4;
+-        sc_tg[tid] = top_wts[s] * ep.down_scale2;
++        sc_tg[tid] = top_wts[s] * ep.down_scale2 * mid_inv;
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+@@ -10980,6 +11100,7 @@ static inline void ops_moe_gu_64x64_impl(device half *x_sorted,
+                                          device const uint *bucket_meta,
+                                          threadgroup half (&W_tg)[2][64 * 32],
+                                          uint2 tgid, uint tid) {
++    float mid_scale = (p.pad1 != 0u) ? as_type<float>(p.pad1) : 1.0f;
+     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
+     if (tgid.y >= n_bkts) return;
+     uint n0 = tgid.x * 64u;
+@@ -11062,7 +11183,7 @@ static inline void ops_moe_gu_64x64_impl(device half *x_sorted,
+                 ulong moff = ulong(bk.start + m) * p.inter + n0 + c;
+                 float gv = float(mid_sorted[moff]);
+                 float uv = acc[i] * ep.up_scale2;
+-                mid_sorted[moff] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap));
++                mid_sorted[moff] = half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             }
+         }
+     }
+@@ -11250,6 +11371,9 @@ static inline void ops_moe_dn_64x64_impl(device half *mid_sorted,
+                                          device const uint *bucket_meta,
+                                          threadgroup half (&W_tg)[2][64 * 32],
+                                          uint2 tgid, uint tid) {
++    float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
++    bool f32_out = (p.fuse_flags & 64u) != 0u;
++    device float *slot_out_f = reinterpret_cast<device float *>(slot_out);
+     uint n_bkts = (p.fixed_buckets > 0u) ? p.fixed_buckets : bucket_meta[0];
+     if (tgid.y >= n_bkts) return;
+     uint n0 = tgid.x * 64u;
+@@ -11299,7 +11423,10 @@ static inline void ops_moe_dn_64x64_impl(device half *mid_sorted,
+                 uint c = uint(idx[0]);
+                 uint m = uint(idx[1]);
+                 if (m < n && n0 + c < p.hidden) {
+-                    slot_out[ulong(bk.start + m) * p.hidden + n0 + c] = half(acc[i] * ep.down_scale2);
++                    ulong dst = ulong(bk.start + m) * p.hidden + n0 + c;
++                    float v = acc[i] * (ep.down_scale2 * mid_inv);
++                    if (f32_out) slot_out_f[dst] = v;
++                    else         slot_out[dst] = half(v);
+                 }
+             }
+         }
+@@ -11312,7 +11439,10 @@ static inline void ops_moe_dn_64x64_impl(device half *mid_sorted,
+                 uint m = uint(idx[1]);
+                 if (m < n && n0 + c < p.hidden) {
+                     uint sl = sorted_slots[bk.start + m];
+-                    slot_out[ulong(sl) * p.hidden + n0 + c] = half(acc[i] * (top_wts[sl] * ep.down_scale2));
++                    ulong dst = ulong(sl) * p.hidden + n0 + c;
++                    float v = acc[i] * (top_wts[sl] * ep.down_scale2 * mid_inv);
++                    if (f32_out) slot_out_f[dst] = v;
++                    else         slot_out[dst] = half(v);
+                 }
+             }
+         }
+@@ -11556,6 +11686,7 @@ static inline void ops_moe_gu_nax16_f32_impl(device const uchar *x_raw,
+         }
+     }
+ 
++    float mid_scale = (p.pad1 != 0u) ? as_type<float>(p.pad1) : 1.0f;
+     #pragma clang loop unroll(full)
+     for (uint16_t i = 0; i < acc_g.get_capacity(); ++i) {
+         if (acc_g.is_valid_element(i)) {
+@@ -11566,7 +11697,7 @@ static inline void ops_moe_gu_nax16_f32_impl(device const uchar *x_raw,
+                 float gv = acc_g[i] * ep.gate_scale2;
+                 float uv = acc_u[i] * ep.up_scale2;
+                 mid[ulong(s_tg[m]) * p.inter + n0 + c] =
+-                    half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap));
++                    half(ops_moe_act(gv, uv, p.act_mode, p.gate_cap, p.up_cap) * mid_scale);
+             }
+         }
+     }
+@@ -11605,7 +11736,8 @@ static inline void ops_moe_dn_nax16_f32_impl(device const half *mid,
+         my_m = my_s * cols4;
+         if (c4 == 0u) {
+             s_tg[r] = my_s;
+-            sc_tg[r] = top_wts[my_s] * ep.down_scale2;
++            float mid_inv = (p.pad1 != 0u) ? (1.0f / as_type<float>(p.pad1)) : 1.0f;
++            sc_tg[r] = top_wts[my_s] * ep.down_scale2 * mid_inv;
+         }
+     }
+ 
+@@ -16166,3 +16298,216 @@ kernel void ops_swiglu_mul_xh(device const float4 *gate [[buffer(0)]],
+         if (sub_lane == 0u) out_xsum[ulong(t) * ng + g] = gs;
+     }
+ }
++
++// Laguna per-head RMSNorm + partial/full half-split RoPE via precomputed inv_freq.
++// p.pad0 = rotary_dim; inv_freq has rotary_dim/2 entries.
++kernel void ops_qk_norm_rope_laguna(device float *buf [[buffer(0)]],
++                                    device const float *gamma [[buffer(1)]],
++                                    device const float *inv_freq [[buffer(2)]],
++                                    constant OpsQkRopeParams &p [[buffer(3)]],
++                                    uint2 tgid [[threadgroup_position_in_grid]],
++                                    uint lane [[thread_index_in_simdgroup]]) {
++    uint h = tgid.x;
++    uint t = tgid.y;
++    if (h >= p.n_heads || t >= p.count || p.head_dim == 0u) return;
++    ulong base = (ulong(t) * p.n_heads + h) * p.head_dim;
++    float sq = 0.0f;
++    for (uint d = lane; d < p.head_dim; d += 32u) {
++        float v = buf[base + d];
++        sq += v * v;
++    }
++    float inv = (p.has_norm != 0u) ? rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps) : 1.0f;
++    for (uint d = lane; d < p.head_dim; d += 32u) {
++        buf[base + d] *= inv * ((p.has_norm != 0u) ? gamma[d] : 1.0f);
++    }
++    uint rotary = p.pad0;
++    uint half_rot = rotary >> 1;
++    if (rotary >= 2u && rotary <= p.head_dim && (rotary & 1u) == 0u) {
++        float pos = float(p.base_pos + t);
++        float mscale = (p.rope_theta > 0.0f) ? p.rope_theta : 1.0f;
++        for (uint d = lane; d < half_rot; d += 32u) {
++            float a = buf[base + d] * mscale;
++            float b = buf[base + half_rot + d] * mscale;
++            float ang = pos * inv_freq[d];
++            float sn = sin(ang);
++            float cs = cos(ang);
++            buf[base + d] = a * cs - b * sn;
++            buf[base + half_rot + d] = b * cs + a * sn;
++        }
++    }
++}
++
++// Laguna per-head attention output gating: out[t,h,d] *= softplus(gate[t,h]).
++kernel void ops_softplus_head_gate(device float *out [[buffer(0)]],
++                                   device const float *gate [[buffer(1)]],
++                                   constant OpsQkRopeParams &p [[buffer(2)]],
++                                   uint2 tgid [[threadgroup_position_in_grid]],
++                                   uint lane [[thread_index_in_simdgroup]]) {
++    uint h = tgid.x;
++    uint t = tgid.y;
++    if (h >= p.n_heads || t >= p.count || p.head_dim == 0u) return;
++    float g = gate[ulong(t) * p.n_heads + h];
++    float sp = (g > 20.0f) ? g : log(1.0f + exp(g));
++    ulong base = (ulong(t) * p.n_heads + h) * p.head_dim;
++    for (uint d = lane; d < p.head_dim; d += 32u) {
++        out[base + d] *= sp;
++    }
++}
++
++// Laguna attention-output softplus per-head gate + FP16 x_h / FP32 group-64 x_sum prep.
++// Writes gated FP32 attn back in place (fallback-friendly), plus half x_h and x_sum in one launch.
++kernel void ops_softplus_prep_xh(device float *attn [[buffer(0)]],
++                                 device const float *gate [[buffer(1)]],
++                                 device half *out_h [[buffer(2)]],
++                                 device float *out_sum [[buffer(3)]],
++                                 constant OpsQkRopeParams &p [[buffer(4)]],
++                                 uint2 tgid [[threadgroup_position_in_grid]],
++                                 uint lane [[thread_index_in_simdgroup]]) {
++    uint g = tgid.x;
++    uint t = tgid.y;
++    if (t >= p.count || p.head_dim == 0u) return;
++    uint gph = p.head_dim >> 6;
++    if (gph == 0u) return;
++    uint ng = p.n_heads * gph;
++    if (g >= ng) return;
++    uint head = g / gph;
++    float gv = gate[ulong(t) * p.n_heads + head];
++    float sp = (gv > 20.0f) ? gv : log(1.0f + exp(gv));
++    ulong base2 = (ulong(t) * ng + g) * 32u + lane;
++    device const float2 *src = reinterpret_cast<device const float2 *>(attn);
++    device float2 *dst = reinterpret_cast<device float2 *>(attn);
++    device half2 *xh = reinterpret_cast<device half2 *>(out_h);
++    float2 v = src[base2];
++    v.x *= sp;
++    v.y *= sp;
++    dst[base2] = v;
++    xh[base2] = half2(v.x, v.y);
++    float s = simd_sum(v.x + v.y);
++    if (lane == 0u) out_sum[ulong(t) * ng + g] = s;
++}
++
++struct OpsLagunaKvParams {
++    uint count;
++    uint nq;
++    uint nk;
++    uint head_dim;
++    uint base_pos;
++    uint rotary_dim;
++    uint sliding;
++    uint kv_cap;
++    float eps;
++    float mscale;
++};
++
++// Laguna fused Q RMSNorm+RoPE, K RMSNorm+RoPE, V copy -> FP16 KV cache write (1 launch/layer).
++kernel void ops_qk_norm_rope_kv_laguna(device float *q [[buffer(0)]],
++                                       device const float *k_in [[buffer(1)]],
++                                       device const float *v_in [[buffer(2)]],
++                                       device const float *q_gamma [[buffer(3)]],
++                                       device const float *k_gamma [[buffer(4)]],
++                                       device const float *inv_freq [[buffer(5)]],
++                                       device half *k_cache [[buffer(6)]],
++                                       device half *v_cache [[buffer(7)]],
++                                       constant OpsLagunaKvParams &p [[buffer(8)]],
++                                       uint2 tgid [[threadgroup_position_in_grid]],
++                                       uint lane [[thread_index_in_simdgroup]]) {
++    uint h_idx = tgid.x;
++    uint t = tgid.y;
++    uint hd = p.head_dim;
++    if (h_idx >= p.nq + p.nk || t >= p.count || hd == 0u || hd > 256u || (hd & 1u) != 0u) return;
++    uint elems = (hd + 31u) / 32u;
++    uint half_rot = p.rotary_dim >> 1;
++    uint rot_steps = (half_rot + 31u) / 32u;
++    float pos = float(p.base_pos + t);
++
++    if (h_idx < p.nq) {
++        ulong base = (ulong(t) * p.nq + h_idx) * hd;
++        float val[8] = {};
++        float sq = 0.0f;
++        for (uint e = 0u; e < elems; ++e) {
++            uint d = e * 32u + lane;
++            if (d < hd) {
++                float v = q[base + d];
++                val[e] = v;
++                sq += v * v;
++            }
++        }
++        float inv = rsqrt(simd_sum(sq) / float(hd) + p.eps);
++        for (uint e = 0u; e < elems; ++e) {
++            uint d = e * 32u + lane;
++            if (d < hd) {
++                float v = val[e] * inv * q_gamma[d];
++                if (d < p.rotary_dim) v *= p.mscale;
++                val[e] = v;
++            }
++        }
++        for (uint e = 0u; e < rot_steps; ++e) {
++            uint d = e * 32u + lane;
++            if (d < half_rot) {
++                uint eb = (half_rot >> 5) + e;
++                float a = val[e];
++                float b = val[eb];
++                float ang = pos * inv_freq[d];
++                float sn = sin(ang);
++                float cs = cos(ang);
++                val[e] = a * cs - b * sn;
++                val[eb] = b * cs + a * sn;
++            }
++        }
++        for (uint e = 0u; e < elems; ++e) {
++            uint d = e * 32u + lane;
++            if (d < hd) q[base + d] = val[e];
++        }
++        return;
++    }
++
++    uint kh = h_idx - p.nq;
++    uint slot_pos = p.base_pos + t;
++    uint slot = (p.sliding > 0u) ? (slot_pos & (p.kv_cap - 1u)) : slot_pos;
++    if (slot >= p.kv_cap) return;
++    ulong src_off = (ulong(t) * p.nk + kh) * hd;
++    ulong dst_off = (ulong(slot) * p.nk + kh) * hd;
++    float kval[8] = {};
++    float vval[8] = {};
++    float ksq = 0.0f;
++    for (uint e = 0u; e < elems; ++e) {
++        uint d = e * 32u + lane;
++        if (d < hd) {
++            float kv = k_in[src_off + d];
++            kval[e] = kv;
++            ksq += kv * kv;
++            vval[e] = v_in[src_off + d];
++        }
++    }
++    float kinv = rsqrt(simd_sum(ksq) / float(hd) + p.eps);
++    for (uint e = 0u; e < elems; ++e) {
++        uint d = e * 32u + lane;
++        if (d < hd) {
++            float v = kval[e] * kinv * k_gamma[d];
++            if (d < p.rotary_dim) v *= p.mscale;
++            kval[e] = v;
++        }
++    }
++    for (uint e = 0u; e < rot_steps; ++e) {
++        uint d = e * 32u + lane;
++        if (d < half_rot) {
++            uint eb = (half_rot >> 5) + e;
++            float a = kval[e];
++            float b = kval[eb];
++            float ang = pos * inv_freq[d];
++            float sn = sin(ang);
++            float cs = cos(ang);
++            kval[e] = a * cs - b * sn;
++            kval[eb] = b * cs + a * sn;
++        }
++    }
++    device half *kd = k_cache + dst_off;
++    device half *vd = v_cache + dst_off;
++    for (uint e = 0u; e < elems; ++e) {
++        uint d = e * 32u + lane;
++        if (d < hd) {
++            kd[d] = half(clamp(kval[e], -65504.0f, 65504.0f));
++            vd[d] = half(clamp(vval[e], -65504.0f, 65504.0f));
++        }
++    }
++}
 diff --git a/native/qwen35.inc b/native/qwen35.inc
 index dfb9319..2384ac3 100644
 --- a/native/qwen35.inc
@@ -151,6 +1079,181 @@ index 062fac3..fc381fe 100644
      pub(crate) fn entry_id(&self, name: &str) -> Option<usize> {
          self.entry_index.get(name).copied()
      }
+diff --git a/src/decoder.rs b/src/decoder.rs
+index bccea13..e907b10 100644
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -2,6 +2,7 @@ use crate::{
+     Checkpoint,
+     deepseek::{DeepSeek, DeepSeekPromptSnap},
+     inkling2::{Inkling2, Inkling2PromptSnap},
++    laguna::Laguna,
+     mistral5::{Mistral5, Mistral5PromptSnap},
+     muse_glimmer::{MuseGlimmer, MuseGlimmerPromptSnap},
+     qwen4::{Qwen4, Qwen4PromptSnap},
+@@ -27,6 +28,7 @@ pub(crate) mod state_kind {
+     pub(crate) const QWEN4: u32 = 5;
+     pub(crate) const QWEN35: u32 = 6;
+     pub(crate) const MISTRAL5: u32 = 7;
++    pub(crate) const LAGUNA: u32 = 8;
+ }
+ 
+ /// Complete, self-contained decoder state at `pos` for the persistent SSD
+@@ -86,6 +88,7 @@ pub fn greedy_token(logits: &[f32]) -> Result<u32, String> {
+ enum State {
+     DeepSeek(DeepSeek),
+     Inkling2(Inkling2),
++    Laguna(Laguna),
+     MuseGlimmer(MuseGlimmer),
+     Qwen35(Qwen35),
+     Qwen4(Qwen4),
+@@ -142,6 +145,7 @@ impl Checkpoint {
+                 State::Inkling2(Inkling2::new(self)?)
+             }
+             "muse_glimmer" | "muse_glimmer_text" => State::MuseGlimmer(MuseGlimmer::new(self)?),
++            "laguna" => State::Laguna(Laguna::new(self)?),
+             "deepseek_v41"
+             | "deepseek_v41_text"
+             | "deepseek_v3"
+@@ -155,6 +159,7 @@ impl Checkpoint {
+             State::DeepSeek(s) => s.vocab_size(),
+             State::Inkling2(s) => s.vocab_size(),
+             State::MuseGlimmer(s) => s.vocab_size(),
++            State::Laguna(s) => s.vocab_size(),
+             _ => vocab,
+         };
+         let limit = match &mut state {
+@@ -195,6 +200,18 @@ impl Checkpoint {
+                     cap
+                 }
+             }
++            State::Laguna(s) => {
++                let cap = model_max.min(s.context_limit());
++                if let Some(req) = max_model_len {
++                    if req > cap {
++                        return Err(format!("max_model_len {req} exceeds Laguna context limit {cap}"));
++                    }
++                    s.set_context_limit(req);
++                    req
++                } else {
++                    cap
++                }
++            }
+         };
+         Ok(Decoder { checkpoint: self, state, vocab, position: Some(0), limit, multimodal: None })
+     }
+@@ -229,6 +246,7 @@ impl Decoder<'_> {
+             State::MuseGlimmer(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::MuseGlimmer),
+             State::Qwen4(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen4),
+             State::Qwen35(s) => s.snapshot_prompt(self.checkpoint, pos).map(PromptSnapshot::Qwen35),
++            State::Laguna(_) => None,
+         }
+     }
+ 
+@@ -247,6 +265,7 @@ impl Decoder<'_> {
+             State::MuseGlimmer(s) => (state_kind::MUSE_GLIMMER, s.export_state(c, pos)?),
+             State::Qwen4(s) => (state_kind::QWEN4, s.export_state(c, pos)?),
+             State::Qwen35(s) => (state_kind::QWEN35, s.export_state(c, pos)?),
++            State::Laguna(_) => return None,
+         };
+         Some(StateExport { kind, pos, meta, bufs })
+     }
+@@ -267,6 +286,7 @@ impl Decoder<'_> {
+             (State::MuseGlimmer(s), state_kind::MUSE_GLIMMER) => s.import_state(c, pos, meta, bufs),
+             (State::Qwen4(s), state_kind::QWEN4) => s.import_state(c, pos, meta, bufs),
+             (State::Qwen35(s), state_kind::QWEN35) => s.import_state(c, pos, meta, bufs),
++            (State::Laguna(_), _) => false,
+             _ => false,
+         };
+         if ok {
+@@ -326,6 +346,7 @@ impl Decoder<'_> {
+             State::MuseGlimmer(_) => state_kind::MUSE_GLIMMER,
+             State::Qwen4(_) => state_kind::QWEN4,
+             State::Qwen35(_) => state_kind::QWEN35,
++            State::Laguna(_) => state_kind::LAGUNA,
+         }
+     }
+ 
+@@ -374,6 +395,7 @@ impl Decoder<'_> {
+             (State::MuseGlimmer(s), PromptSnapshot::MuseGlimmer(ms)) => s.restore_prompt_snapshot(self.checkpoint, ms),
+             (State::Qwen4(s), PromptSnapshot::Qwen4(qs)) => s.restore_prompt_snapshot(self.checkpoint, qs),
+             (State::Qwen35(s), PromptSnapshot::Qwen35(qs)) => s.restore_prompt_snapshot(self.checkpoint, qs),
++            (State::Laguna(_), _) => false,
+             _ => false,
+         };
+         if ok {
+@@ -394,7 +416,7 @@ impl Decoder<'_> {
+             State::Inkling2(s) => State::Inkling2(s.clone_live(self.checkpoint, pos)?),
+             State::MuseGlimmer(s) => State::MuseGlimmer(s.clone_live(self.checkpoint, pos)?),
+             State::Qwen4(s) => State::Qwen4(s.clone_live(self.checkpoint, pos)?),
+-            State::Mistral5(_) | State::Qwen35(_) => return None,
++            State::Mistral5(_) | State::Qwen35(_) | State::Laguna(_) => return None,
+         };
+         Some(Self {
+             checkpoint: self.checkpoint,
+@@ -435,6 +457,13 @@ impl Decoder<'_> {
+             let (logits, _) = s.forward_tokens(self.checkpoint, tokens, start, true)?;
+             return self.finish_projection(end, logits);
+         }
++        if matches!(self.state, State::Laguna(_)) {
++            let end = self.begin_chunk(tokens)?;
++            let start = end - tokens.len();
++            let State::Laguna(s) = &mut self.state else { unreachable!() };
++            let (logits, _) = s.forward_tokens(self.checkpoint, tokens, start, true, false)?;
++            return self.finish_projection(end, logits);
++        }
+         let (end, hidden) = self.forward_chunk(tokens)?;
+         let logits = self.checkpoint.linear(self.head(), &hidden)?;
+         self.finish_projection(end, logits)
+@@ -900,6 +929,7 @@ impl Decoder<'_> {
+             State::Qwen35(s) => s.head.as_str(),
+             State::Qwen4(s) => s.head,
+             State::Mistral5(_) => "language_model.lm_head",
++            State::Laguna(_) => "language_model.lm_head",
+         }
+     }
+ 
+@@ -938,6 +968,14 @@ impl Decoder<'_> {
+             self.finish_advance(end);
+             return Ok(());
+         }
++        if matches!(self.state, State::Laguna(_)) {
++            let end = self.begin_chunk(tokens)?;
++            let start = end - tokens.len();
++            let State::Laguna(s) = &mut self.state else { unreachable!() };
++            s.advance_tokens(self.checkpoint, tokens, start)?;
++            self.finish_advance(end);
++            return Ok(());
++        }
+         let (end, _) = self.forward_chunk(tokens)?;
+         self.finish_advance(end);
+         Ok(())
+@@ -953,7 +991,7 @@ impl Decoder<'_> {
+         }
+         let end = pos.checked_add(tokens.len()).ok_or("context length overflow")?;
+         match &self.state {
+-            State::DeepSeek(_) | State::Inkling2(_) | State::MuseGlimmer(_) | State::Qwen35(_) => (),
++            State::DeepSeek(_) | State::Inkling2(_) | State::MuseGlimmer(_) | State::Qwen35(_) | State::Laguna(_) => (),
+             State::Qwen4(s) => s.check_position(end - 1)?,
+             State::Mistral5(s) => s.check_position(end - 1)?,
+         }
+@@ -1018,6 +1056,16 @@ impl Decoder<'_> {
+             )?;
+             return Ok((end, Vec::new(), captured, pre_tok));
+         }
++        if matches!(self.state, State::Laguna(_)) {
++            if capture_layers.is_some() {
++                return Err("target capture is not supported for Laguna".into());
++            }
++            let end = self.begin_chunk(tokens)?;
++            let start = end - tokens.len();
++            let State::Laguna(s) = &mut self.state else { unreachable!() };
++            let (_, pre_tok) = s.forward_tokens(self.checkpoint, tokens, start, false, emit_greedy)?;
++            return Ok((end, Vec::new(), Vec::new(), pre_tok));
++        }
+         if capture_layers.is_some() {
+             return Err("DFlash2 target capture requires Qwen4, Inkling2, or MuseGlimmer".into());
+         }
 diff --git a/src/dflash2.rs b/src/dflash2.rs
 index d509c58..2034945 100644
 --- a/src/dflash2.rs
@@ -169,6 +1272,1430 @@ index d509c58..2034945 100644
  /// Shared, immutable DFlash2 / DFlash1 draft model bound to a target checkpoint's GPU context.
  pub struct DFlash2 {
      handle: NonNull<c_void>,
+diff --git a/src/laguna.rs b/src/laguna.rs
+new file mode 100644
+index 0000000..d5eac48
+--- /dev/null
++++ b/src/laguna.rs
+@@ -0,0 +1,1226 @@
++//! Laguna XS 2.1 (33B MoE, 3B active): hybrid sliding/global gated attention +
++//! 256-expert top-8 sigmoid MoE, built on Inferrax's modular Metal OpsTape.
++//!
++//! Supports MLX affine 4-bit g64 checkpoints (`quantization` mixed 4/8-bit router
++//! gates), FP16 KV caches (sliding ring + growable global), greedy decode via
++//! OpsTape, and single-command-buffer prefill chunks.
++
++use crate::checkpoint::{Checkpoint, KvCacheMode};
++use crate::linear::{Linear, NativeProjection};
++use crate::ops::{
++    OpsAttnParams, OpsBuffer, OpsLagunaKvParams, OpsMoeBucket, OpsMoeParams, OpsMoePlanePtr,
++    OpsPostPreNormXhParams, OpsRouteParams, OpsTape,
++};
++use serde_json::Value;
++use std::ffi::c_void;
++use std::rc::Rc;
++
++const PREFILL_CHUNK: usize = 128;
++// Scale routed MoE intermediate activations down before storing them in FP16
++// (`mid`); the down projection is linear, so its slot output is scaled back up.
++// Expert 161 in layer 38 produces SwiGLU activations > 6e5 on BOS token 0.
++const MOE_MID_SCALE: f32 = 1.0 / 512.0;
++
++#[derive(Clone, Debug)]
++pub(crate) struct LagunaConfig {
++    pub(crate) hidden: usize,
++    pub(crate) inter: usize,
++    pub(crate) num_layers: usize,
++    pub(crate) nk: usize,
++    pub(crate) hd: usize,
++    pub(crate) vocab: usize,
++    pub(crate) max_pos: usize,
++    pub(crate) eps: f32,
++    pub(crate) sliding_window: usize,
++    pub(crate) layer_nq: Vec<usize>,
++    pub(crate) layer_is_sliding: Vec<bool>,
++    pub(crate) layer_is_moe: Vec<bool>,
++    pub(crate) n_experts: usize,
++    pub(crate) top_k: usize,
++    pub(crate) moe_inter: usize,
++    pub(crate) shared_inter: usize,
++    pub(crate) routed_scale: f32,
++    pub(crate) prefix: String,
++    pub(crate) embed_name: String,
++    pub(crate) head_name: String,
++}
++
++fn req_usize(cfg: &Value, key: &str) -> Result<usize, String> {
++    cfg.get(key)
++        .and_then(Value::as_u64)
++        .and_then(|n| usize::try_from(n).ok())
++        .filter(|&n| n > 0)
++        .ok_or_else(|| format!("laguna config missing or invalid {key}"))
++}
++
++impl LagunaConfig {
++    fn from_checkpoint(c: &Checkpoint) -> Result<Self, String> {
++        let cfg = c.text();
++        let hidden = req_usize(cfg, "hidden_size")?;
++        let inter = req_usize(cfg, "intermediate_size")?;
++        let num_layers = req_usize(cfg, "num_hidden_layers")?;
++        let nk = req_usize(cfg, "num_key_value_heads")?;
++        let hd = req_usize(cfg, "head_dim")?;
++        let vocab = req_usize(cfg, "vocab_size")?;
++        let max_pos = cfg
++            .get("max_position_embeddings")
++            .and_then(Value::as_u64)
++            .and_then(|n| usize::try_from(n).ok())
++            .filter(|&n| n > 0)
++            .unwrap_or(262_144);
++        let eps = cfg.get("rms_norm_eps").and_then(Value::as_f64).unwrap_or(1e-6) as f32;
++        let sliding_window = cfg
++            .get("sliding_window")
++            .and_then(Value::as_u64)
++            .and_then(|n| usize::try_from(n).ok())
++            .filter(|&n| n > 0)
++            .unwrap_or(512);
++        let n_experts = req_usize(cfg, "num_experts")?;
++        let top_k = req_usize(cfg, "num_experts_per_tok")?;
++        let moe_inter = req_usize(cfg, "moe_intermediate_size")?;
++        let shared_inter = req_usize(cfg, "shared_expert_intermediate_size")?;
++        let routed_scale = cfg
++            .get("moe_routed_scaling_factor")
++            .and_then(Value::as_f64)
++            .unwrap_or(1.0) as f32;
++        let default_nq = req_usize(cfg, "num_attention_heads")?;
++        let stride = cfg
++            .get("decoder_sparse_step")
++            .and_then(Value::as_u64)
++            .and_then(|n| usize::try_from(n).ok())
++            .unwrap_or(1)
++            .max(1);
++        let layer_nq = match cfg.get("num_attention_heads_per_layer").and_then(Value::as_array) {
++            Some(arr) => {
++                if arr.len() != num_layers {
++                    return Err(format!(
++                        "laguna num_attention_heads_per_layer len {} != {num_layers}",
++                        arr.len()
++                    ));
++                }
++                arr.iter()
++                    .map(|v| {
++                        v.as_u64()
++                            .and_then(|n| usize::try_from(n).ok())
++                            .filter(|&n| n > 0 && n.is_multiple_of(nk))
++                            .ok_or_else(|| "laguna invalid per-layer head count".to_owned())
++                    })
++                    .collect::<Result<Vec<_>, _>>()?
++            }
++            None => vec![default_nq; num_layers],
++        };
++        let layer_is_sliding = match cfg.get("layer_types").and_then(Value::as_array) {
++            Some(arr) => {
++                if arr.len() != num_layers {
++                    return Err(format!("laguna layer_types len {} != {num_layers}", arr.len()));
++                }
++                arr.iter()
++                    .map(|v| match v.as_str() {
++                        Some("sliding_attention") => Ok(true),
++                        Some("full_attention") => Ok(false),
++                        other => Err(format!("laguna unsupported layer_type: {other:?}")),
++                    })
++                    .collect::<Result<Vec<_>, _>>()?
++            }
++            None => vec![false; num_layers],
++        };
++        let mlp_only: Vec<usize> = cfg
++            .get("mlp_only_layers")
++            .and_then(Value::as_array)
++            .map(|a| {
++                a.iter()
++                    .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
++                    .collect()
++            })
++            .unwrap_or_default();
++        let layer_is_moe = (0..num_layers)
++            .map(|i| n_experts > 0 && (i + 1).is_multiple_of(stride) && !mlp_only.contains(&i))
++            .collect();
++        if hidden != 2048 && hidden % 4 != 0 {
++            return Err(format!("laguna unsupported hidden_size {hidden}"));
++        }
++        if hd == 0 || hd > 256 || hd % 2 != 0 {
++            return Err(format!("laguna unsupported head_dim {hd}"));
++        }
++        let prefix = if c.has("language_model.model.embed_tokens.weight") {
++            "language_model.model".to_owned()
++        } else if c.has("model.language_model.embed_tokens.weight") {
++            "model.language_model".to_owned()
++        } else {
++            "model".to_owned()
++        };
++        let head_name = if c.has("language_model.lm_head.weight") {
++            "language_model.lm_head".to_owned()
++        } else {
++            "lm_head".to_owned()
++        };
++        let embed_name = format!("{prefix}.embed_tokens");
++        Ok(Self {
++            hidden,
++            inter,
++            num_layers,
++            nk,
++            hd,
++            vocab,
++            max_pos,
++            eps,
++            sliding_window,
++            layer_nq,
++            layer_is_sliding,
++            layer_is_moe,
++            n_experts,
++            top_k,
++            moe_inter,
++            shared_inter,
++            routed_scale,
++            prefix,
++            embed_name,
++            head_name,
++        })
++    }
++}
++
++fn upload_f32(gpu: &Linear, vals: &[f32]) -> Result<OpsBuffer, String> {
++    let mut buf = OpsBuffer::new(gpu, (vals.len() * 4).max(16), true)?;
++    buf.as_mut_slice::<f32>(vals.len()).copy_from_slice(vals);
++    Ok(buf)
++}
++
++fn upload_tensor(c: &Checkpoint, gpu: &Linear, name: &str) -> Result<OpsBuffer, String> {
++    let vals = c.values(name)?;
++    upload_f32(gpu, &vals)
++}
++
++fn rope_inv_freq(head_dim: usize, partial: f32, base: f32, yarn: Option<(f32, f32, f32)>) -> Vec<f32> {
++    let dim = ((head_dim as f32) * partial).round() as usize;
++    let half = (dim / 2).max(1);
++    let mut inv: Vec<f32> = (0..half)
++        .map(|i| 1.0 / base.powf((2 * i) as f32 / dim as f32))
++        .collect();
++    if let Some((factor, orig_max, beta_fast)) = yarn {
++        let beta_slow = 1.0f32;
++        let find = |rot: f32| -> f32 {
++            (dim as f32 * (orig_max / (rot * 2.0 * std::f32::consts::PI)).ln())
++                / (2.0 * base.ln())
++        };
++        let low = find(beta_fast).floor().clamp(0.0, (dim - 1) as f32);
++        let high = find(beta_slow).ceil().clamp(0.0, (dim - 1) as f32);
++        let span = if (high - low).abs() < 1e-6 { 1e-3 } else { high - low };
++        for (i, v) in inv.iter_mut().enumerate() {
++            let ramp = ((i as f32 - low) / span).clamp(0.0, 1.0);
++            let mask = 1.0 - ramp;
++            *v *= mask + (1.0 - mask) / factor;
++        }
++    }
++    inv
++}
++
++struct KvCache {
++    is_sliding: bool,
++    cap: usize,
++    nk: usize,
++    hd: usize,
++    k: OpsBuffer,
++    v: OpsBuffer,
++}
++
++impl KvCache {
++    fn new(gpu: &Linear, nk: usize, hd: usize, sliding: usize) -> Result<Self, String> {
++        let is_sliding = sliding > 0;
++        let cap = if is_sliding {
++            (sliding + PREFILL_CHUNK).next_power_of_two()
++        } else {
++            256
++        };
++        let bytes = cap * nk * hd * 2;
++        Ok(Self {
++            is_sliding,
++            cap,
++            nk,
++            hd,
++            k: OpsBuffer::new(gpu, bytes, false)?,
++            v: OpsBuffer::new(gpu, bytes, false)?,
++        })
++    }
++
++    fn ensure_cap(&mut self, gpu: &Linear, need_pos: usize, used_pos: usize) -> Result<(), String> {
++        if self.is_sliding || need_pos <= self.cap {
++            return Ok(());
++        }
++        let mut new_cap = self.cap.max(256);
++        while new_cap < need_pos {
++            new_cap *= 2;
++        }
++        let bytes = new_cap * self.nk * self.hd * 2;
++        let new_k = OpsBuffer::new(gpu, bytes, false)?;
++        let new_v = OpsBuffer::new(gpu, bytes, false)?;
++        let copy = used_pos * self.nk * self.hd * 2;
++        if copy > 0 {
++            let mut tape = OpsTape::default();
++            tape.copy_buf(self.k.as_buf(), new_k.as_buf(), copy);
++            tape.copy_buf(self.v.as_buf(), new_v.as_buf(), copy);
++            tape.execute(gpu, &[])?;
++        }
++        self.k = new_k;
++        self.v = new_v;
++        self.cap = new_cap;
++        Ok(())
++    }
++}
++
++struct Scratch {
++    cap: usize,
++    x_cur: OpsBuffer,
++    x_norm: OpsBuffer,
++    x_h: OpsBuffer,
++    x_sum: OpsBuffer,
++    q: OpsBuffer,
++    k: OpsBuffer,
++    v: OpsBuffer,
++    g: OpsBuffer,
++    attn_out: OpsBuffer,
++    attn_proj: OpsBuffer,
++    mlp_gate: OpsBuffer,
++    mlp_up: OpsBuffer,
++    mlp_out: OpsBuffer,
++    shared_gate: OpsBuffer,
++    shared_up: OpsBuffer,
++    shared_out: OpsBuffer,
++    shared_h: OpsBuffer,
++    shared_sum: OpsBuffer,
++    dense_h: OpsBuffer,
++    dense_sum: OpsBuffer,
++    moe_out: OpsBuffer,
++    route_logits: OpsBuffer,
++    top_ids: OpsBuffer,
++    top_wts: OpsBuffer,
++    moe_mid: OpsBuffer,
++    moe_slot_out: OpsBuffer,
++    moe_sorted: OpsBuffer,
++    moe_buckets: OpsBuffer,
++    moe_bucket_meta: OpsBuffer,
++    part_ml: OpsBuffer,
++    part_o: OpsBuffer,
++    head_in: OpsBuffer,
++    logits: OpsBuffer,
++    win_ids: OpsBuffer,
++    win_vals: OpsBuffer,
++}
++
++impl Scratch {
++    fn new(gpu: &Linear, cfg: &LagunaConfig) -> Result<Self, String> {
++        let cap = PREFILL_CHUNK;
++        let h = cfg.hidden;
++        let max_nq = cfg.layer_nq.iter().copied().max().unwrap_or(1);
++        let q_dim = max_nq * cfg.hd;
++        let kv_dim = cfg.nk * cfg.hd;
++        let inter = cfg.inter.max(cfg.moe_inter).max(cfg.shared_inter);
++        let max_dim = q_dim.max(h).max(inter).max(2 * h);
++        let top_k = cfg.top_k;
++        let n_experts = cfg.n_experts;
++        let slots = cap * top_k;
++        let mut logits = OpsBuffer::new(gpu, cfg.vocab * 4, true)?;
++        let _ = &mut logits;
++        Ok(Self {
++            cap,
++            x_cur: OpsBuffer::new(gpu, cap * h * 4, true)?,
++            x_norm: OpsBuffer::new(gpu, cap * h * 4, false)?,
++            x_h: OpsBuffer::new(gpu, cap.max(16) * max_dim * 2, false)?,
++            x_sum: OpsBuffer::new(gpu, cap.max(16) * (max_dim / 64).max(1) * 4, false)?,
++            q: OpsBuffer::new(gpu, cap * q_dim * 4, false)?,
++            k: OpsBuffer::new(gpu, cap * kv_dim * 4, false)?,
++            v: OpsBuffer::new(gpu, cap * kv_dim * 4, false)?,
++            g: OpsBuffer::new(gpu, cap * max_nq.max(1) * 4, false)?,
++            attn_out: OpsBuffer::new(gpu, cap * q_dim * 4, false)?,
++            attn_proj: OpsBuffer::new(gpu, cap * h * 4, false)?,
++            mlp_gate: OpsBuffer::new(gpu, cap * inter * 4, false)?,
++            mlp_up: OpsBuffer::new(gpu, cap * inter * 4, false)?,
++            mlp_out: OpsBuffer::new(gpu, cap * h * 4, false)?,
++            shared_gate: OpsBuffer::new(gpu, cap * cfg.shared_inter.max(1) * 4, false)?,
++            shared_up: OpsBuffer::new(gpu, cap * cfg.shared_inter.max(1) * 4, false)?,
++            shared_out: OpsBuffer::new(gpu, cap * h * 4, false)?,
++            shared_h: OpsBuffer::new(gpu, cap * cfg.shared_inter.max(1) * 2, false)?,
++            shared_sum: OpsBuffer::new(gpu, cap * (cfg.shared_inter.max(64) / 64) * 4, false)?,
++            dense_h: OpsBuffer::new(gpu, cap * cfg.inter.max(1) * 2, false)?,
++            dense_sum: OpsBuffer::new(gpu, cap * (cfg.inter.max(64) / 64) * 4, false)?,
++            moe_out: OpsBuffer::new(gpu, cap * h * 4, false)?,
++            route_logits: OpsBuffer::new(gpu, cap * n_experts * 4, false)?,
++            top_ids: OpsBuffer::new(gpu, slots * 4, true)?,
++            top_wts: OpsBuffer::new(gpu, slots * 4, true)?,
++            moe_mid: OpsBuffer::new(gpu, slots * cfg.moe_inter * 2, false)?,
++            moe_slot_out: OpsBuffer::new(gpu, slots * h * 4, false)?,
++            moe_sorted: OpsBuffer::new(gpu, slots * 8, true)?,
++            moe_buckets: OpsBuffer::new(gpu, slots * std::mem::size_of::<OpsMoeBucket>(), true)?,
++            moe_bucket_meta: OpsBuffer::new(gpu, 16, true)?,
++            part_ml: OpsBuffer::new(gpu, 16 * max_nq * 64 * 8, false)?,
++            part_o: OpsBuffer::new(gpu, 16 * max_nq * 64 * cfg.hd * 4, false)?,
++            head_in: OpsBuffer::new(gpu, h * 4, false)?,
++            logits,
++            win_ids: OpsBuffer::new(gpu, ((cfg.vocab + 511) / 512) * 4, true)?,
++            win_vals: OpsBuffer::new(gpu, ((cfg.vocab + 511) / 512) * 4, true)?,
++        })
++    }
++}
++
++struct LagunaLayer {
++    nq: usize,
++    is_sliding: bool,
++    is_moe: bool,
++    input_norm: OpsBuffer,
++    post_norm: OpsBuffer,
++    q_norm: OpsBuffer,
++    k_norm: OpsBuffer,
++    q_proj: NativeProjection,
++    k_proj: NativeProjection,
++    v_proj: NativeProjection,
++    o_proj: NativeProjection,
++    g_proj: NativeProjection,
++    gate_proj: Option<NativeProjection>,
++    up_proj: Option<NativeProjection>,
++    down_proj: Option<NativeProjection>,
++    router_proj: Option<NativeProjection>,
++    router_bias: Option<OpsBuffer>,
++    shared_gate: Option<NativeProjection>,
++    shared_up: Option<NativeProjection>,
++    shared_down: Option<NativeProjection>,
++}
++
++pub(crate) struct Laguna {
++    cfg: LagunaConfig,
++    layers: Vec<LagunaLayer>,
++    kv: Vec<KvCache>,
++    final_norm: OpsBuffer,
++    head: NativeProjection,
++    inv_freq_full: OpsBuffer,
++    inv_freq_slide: OpsBuffer,
++    rotary_full: usize,
++    rotary_slide: usize,
++    scratch: Scratch,
++    tape: OpsTape,
++    experts: Rc<LagunaExperts>,
++    emb_scratch: Vec<f32>,
++    limit: usize,
++    use_nax: bool,
++}
++
++fn build_expert_planes(
++    c: &Checkpoint,
++    gpu: &Linear,
++    base: &str,
++    n_experts: usize,
++) -> Result<(OpsBuffer, u64), String> {
++    let pb = c.expert_plane_bytes(base)? as usize;
++    let total = pb
++        .checked_mul(n_experts)
++        .ok_or_else(|| format!("{base}: expert plane total overflow"))?;
++    let mut buf = OpsBuffer::new(gpu, total, true)?;
++    {
++        let dst = buf.as_mut_slice::<u8>(total);
++        for e in 0..n_experts {
++            let m = c.projection_matrix(base, Some(e))?;
++            let a = m.affine.ok_or_else(|| format!("{base}: expected affine expert plane"))?;
++            let mut off = e * pb;
++            dst[off..off + m.data.len()].copy_from_slice(m.data);
++            off += m.data.len();
++            dst[off..off + a.scales.len()].copy_from_slice(a.scales);
++            off += a.scales.len();
++            dst[off..off + a.biases.len()].copy_from_slice(a.biases);
++            off += a.biases.len();
++            if off != (e + 1) * pb {
++                return Err(format!("{base}: expert plane size mismatch"));
++            }
++        }
++    }
++    let base_addr = buf.gpu_address();
++    Ok((buf, base_addr))
++}
++
++struct LagunaExperts {
++    planes: Vec<Option<OpsBuffer>>,
++    _bufs: Vec<OpsBuffer>,
++    slab_handles: Vec<*mut c_void>,
++}
++
++fn build_laguna_experts(c: &Checkpoint, cfg: &LagunaConfig) -> Result<LagunaExperts, String> {
++    let gpu = c.gpu()?;
++    let mut planes = Vec::with_capacity(cfg.num_layers);
++    let mut bufs = Vec::with_capacity(cfg.num_layers * 3);
++    let mut slab_handles = Vec::with_capacity(cfg.num_layers * 3);
++    for i in 0..cfg.num_layers {
++        if !cfg.layer_is_moe[i] {
++            planes.push(None);
++            continue;
++        }
++        let lp = format!("{}.layers.{i}", cfg.prefix);
++        let mut ptrs = vec![OpsMoePlanePtr::default(); cfg.n_experts];
++        for (j, name) in [
++            format!("{lp}.mlp.switch_mlp.gate_proj"),
++            format!("{lp}.mlp.switch_mlp.up_proj"),
++            format!("{lp}.mlp.switch_mlp.down_proj"),
++        ]
++        .iter()
++        .enumerate()
++        {
++            let (buf, base_addr) = build_expert_planes(c, gpu, name, cfg.n_experts)?;
++            let pb = c.expert_plane_bytes(name)? as u64;
++            for e in 0..cfg.n_experts {
++                let a = base_addr + e as u64 * pb;
++                match j {
++                    0 => ptrs[e].gate_addr = a,
++                    1 => ptrs[e].up_addr = a,
++                    _ => ptrs[e].down_addr = a,
++                }
++            }
++            slab_handles.push(buf.raw());
++            bufs.push(buf);
++        }
++        for p in ptrs.iter_mut() {
++            p.gate_scale2 = 1.0;
++            p.up_scale2 = 1.0;
++            p.down_scale2 = 1.0;
++        }
++        let mut planes_buf = OpsBuffer::new(
++            gpu,
++            cfg.n_experts * std::mem::size_of::<OpsMoePlanePtr>(),
++            true,
++        )?;
++        planes_buf
++            .as_mut_slice::<OpsMoePlanePtr>(cfg.n_experts)
++            .copy_from_slice(&ptrs);
++        planes.push(Some(planes_buf));
++    }
++    Ok(LagunaExperts { planes, _bufs: bufs, slab_handles })
++}
++
++impl Laguna {
++    pub(crate) fn new(c: &Checkpoint) -> Result<Self, String> {
++        let cfg = LagunaConfig::from_checkpoint(c)?;
++        let gpu = c.gpu()?;
++        if c.kv_cache() != KvCacheMode::Fp16 {
++            // FP16 KV only for now (INT8 would need separate Laguna attention kernels).
++            return Err("laguna: only --kv-cache fp16 is currently supported".into());
++        }
++        let rotary_slide = cfg.hd;
++        let final_norm = upload_tensor(c, gpu, &format!("{}.norm.weight", cfg.prefix))?;
++        let head = c.native_projection(&cfg.head_name)?;
++        if !head.is_packed() {
++            return Err(format!("laguna: {} requires GPU shared cache budget", cfg.head_name));
++        }
++        // RoPE tables: full-attention YaRN partial 0.5; sliding default partial 1.0.
++        let full_dim = (cfg.hd as f32 * 0.5).round() as usize;
++        let inv_freq_full = upload_f32(
++            gpu,
++            &rope_inv_freq(cfg.hd, 0.5, 500_000.0, Some((32.0, 8192.0, 64.0))),
++        )?;
++        let inv_freq_slide = upload_f32(gpu, &rope_inv_freq(cfg.hd, 1.0, 10_000.0, None))?;
++
++        let experts = c.get_or_init_resident_mtp("laguna.experts.v1", || {
++            build_laguna_experts(c, &cfg)
++        })?;
++        let mut layers = Vec::with_capacity(cfg.num_layers);
++        for i in 0..cfg.num_layers {
++            let lp = format!("{}.layers.{i}", cfg.prefix);
++            let ap = format!("{lp}.self_attn");
++            let nq = cfg.layer_nq[i];
++            let is_sliding = cfg.layer_is_sliding[i];
++            let is_moe = cfg.layer_is_moe[i];
++            let input_norm = upload_tensor(c, gpu, &format!("{lp}.input_layernorm.weight"))?;
++            let post_norm = upload_tensor(c, gpu, &format!("{lp}.post_attention_layernorm.weight"))?;
++            let q_norm = upload_tensor(c, gpu, &format!("{ap}.q_norm.weight"))?;
++            let k_norm = upload_tensor(c, gpu, &format!("{ap}.k_norm.weight"))?;
++            let q_proj = c.native_projection(&format!("{ap}.q_proj"))?;
++            let k_proj = c.native_projection(&format!("{ap}.k_proj"))?;
++            let v_proj = c.native_projection(&format!("{ap}.v_proj"))?;
++            let o_proj = c.native_projection(&format!("{ap}.o_proj"))?;
++            let g_proj = c.native_projection(&format!("{ap}.g_proj"))?;
++            type OptProj = Option<NativeProjection>;
++            type OptBuf = Option<OpsBuffer>;
++            let (
++                dense_gate,
++                dense_up,
++                dense_down,
++                router_proj,
++                router_bias,
++                shared_gate,
++                shared_up,
++                shared_down,
++            ): (OptProj, OptProj, OptProj, OptProj, OptBuf, OptProj, OptProj, OptProj) = if is_moe {
++                let sg = c.native_projection(&format!("{lp}.mlp.shared_expert.gate_proj"))?;
++                let su = c.native_projection(&format!("{lp}.mlp.shared_expert.up_proj"))?;
++                let sd = c.native_projection(&format!("{lp}.mlp.shared_expert.down_proj"))?;
++                let router = c.native_projection(&format!("{lp}.mlp.gate.proj"))?;
++                let rb = upload_tensor(c, gpu, &format!("{lp}.mlp.gate.e_score_correction_bias"))?;
++                (
++                    None,
++                    None,
++                    None,
++                    Some(router),
++                    Some(rb),
++                    Some(sg),
++                    Some(su),
++                    Some(sd),
++                )
++            } else {
++                (
++                    Some(c.native_projection(&format!("{lp}.mlp.gate_proj"))?),
++                    Some(c.native_projection(&format!("{lp}.mlp.up_proj"))?),
++                    Some(c.native_projection(&format!("{lp}.mlp.down_proj"))?),
++                    None,
++                    None,
++                    None,
++                    None,
++                    None,
++                )
++            };
++            if !q_proj.is_packed() || !k_proj.is_packed() || !v_proj.is_packed() || !o_proj.is_packed() || !g_proj.is_packed() {
++                return Err(format!("laguna: layer {i} attention projections require GPU cache budget"));
++            }
++            if let Some(p) = &router_proj {
++                if !p.is_packed() {
++                    return Err(format!("laguna: layer {i} router requires GPU cache budget"));
++                }
++            }
++            layers.push(LagunaLayer {
++                nq,
++                is_sliding,
++                is_moe,
++                input_norm,
++                post_norm,
++                q_norm,
++                k_norm,
++                q_proj,
++                k_proj,
++                v_proj,
++                o_proj,
++                g_proj,
++                gate_proj: dense_gate,
++                up_proj: dense_up,
++                down_proj: dense_down,
++                router_proj,
++                router_bias,
++                shared_gate,
++                shared_up,
++                shared_down,
++            });
++        }
++        let mut kv = Vec::with_capacity(cfg.num_layers);
++        for i in 0..cfg.num_layers {
++            let sliding = if cfg.layer_is_sliding[i] { cfg.sliding_window } else { 0 };
++            kv.push(KvCache::new(gpu, cfg.nk, cfg.hd, sliding)?);
++        }
++        let scratch = Scratch::new(gpu, &cfg)?;
++        let use_nax = OpsTape::has_native_nax(gpu);
++        Ok(Self {
++            limit: cfg.max_pos,
++            cfg,
++            layers,
++            kv,
++            final_norm,
++            head,
++            inv_freq_full,
++            inv_freq_slide,
++            rotary_full: full_dim,
++            rotary_slide,
++            scratch,
++            tape: OpsTape::default(),
++            experts,
++            emb_scratch: Vec::new(),
++            use_nax,
++        })
++    }
++
++    pub(crate) fn vocab_size(&self) -> usize { self.cfg.vocab }
++    pub(crate) fn context_limit(&self) -> usize { self.limit }
++    pub(crate) fn set_context_limit(&mut self, limit: usize) { self.limit = limit.min(self.cfg.max_pos); }
++
++    fn attn_params(&self, layer: &LagunaLayer, cache: &KvCache, count: usize, base_pos: usize) -> OpsAttnParams {
++        OpsAttnParams {
++            count: count as u32,
++            base_pos: base_pos as u32,
++            nq: layer.nq as u32,
++            nk: self.cfg.nk as u32,
++            head_dim: self.cfg.hd as u32,
++            kv_cap: cache.cap as u32,
++            sliding: if layer.is_sliding { self.cfg.sliding_window as u32 } else { 0 },
++            d_rel: 0,
++            rel_extent: 0,
++            has_sink: 0,
++            has_gate: 0,
++            kv_int8: 0,
++            scale: 1.0 / (self.cfg.hd as f32).sqrt(),
++            splits: 64,
++            k_clip_thresh: 0.0,
++            v_norm_eps: 0.0,
++        }
++    }
++
++    pub(crate) fn forward_tokens(
++        &mut self,
++        c: &Checkpoint,
++        tokens: &[u32],
++        start_pos: usize,
++        need_logits: bool,
++        emit_greedy: bool,
++    ) -> Result<(Vec<f32>, Option<u32>), String> {
++        if tokens.is_empty() {
++            return Err("empty laguna token slice".into());
++        }
++        if start_pos + tokens.len() > self.limit {
++            return Err(format!(
++                "laguna context length {} exceeds limit {}",
++                start_pos + tokens.len(),
++                self.limit
++            ));
++        }
++        let gpu = c.gpu()?;
++        let total = tokens.len();
++        if let Some(tok) = tokens.iter().find(|&&t| t as usize >= self.cfg.vocab) {
++            return Err(format!("token {tok} outside vocab {}", self.cfg.vocab));
++        }
++        // Grow global KV caches once for the entire prompt.
++        for (li, layer) in self.layers.iter().enumerate() {
++            if !layer.is_sliding {
++                self.kv[li].ensure_cap(gpu, start_pos + total, start_pos)?;
++            }
++        }
++        let mut last_logits = Vec::new();
++        let mut last_tok = None;
++        let mut offset = 0usize;
++        while offset < total {
++            let count = (total - offset).min(PREFILL_CHUNK);
++            let is_last = offset + count == total;
++            let chunk = &tokens[offset..offset + count];
++            let chunk_pos = start_pos + offset;
++            let want_logits = is_last && need_logits;
++            let want_greedy = is_last && emit_greedy;
++            let (logits, tok) = self.run_chunk(c, gpu, chunk, chunk_pos, want_logits, want_greedy)?;
++            if is_last {
++                last_logits = logits;
++                last_tok = tok;
++            }
++            offset += count;
++        }
++        Ok((last_logits, last_tok))
++    }
++
++    pub(crate) fn advance_tokens(
++        &mut self,
++        c: &Checkpoint,
++        tokens: &[u32],
++        start_pos: usize,
++    ) -> Result<(), String> {
++        let _ = self.forward_tokens(c, tokens, start_pos, false, false)?;
++        Ok(())
++    }
++
++    fn run_chunk(
++        &mut self,
++        c: &Checkpoint,
++        gpu: &Linear,
++        tokens: &[u32],
++        base_pos: usize,
++        need_logits: bool,
++        emit_greedy: bool,
++    ) -> Result<(Vec<f32>, Option<u32>), String> {
++        let count = tokens.len();
++        if count == 0 || count > self.scratch.cap {
++            return Err("laguna invalid chunk size".into());
++        }
++        let h = self.cfg.hidden;
++        let eps = self.cfg.eps;
++        // Embed on CPU into the shared x_cur buffer.
++        self.emb_scratch.clear();
++        self.emb_scratch.reserve(count * h);
++        for &tok in tokens {
++            c.row_into(&self.cfg.embed_name, tok as usize, &mut self.emb_scratch)?;
++        }
++        if self.emb_scratch.len() != count * h {
++            return Err("laguna embedding width mismatch".into());
++        }
++        self.scratch
++            .x_cur
++            .as_mut_slice::<f32>(count * h)
++            .copy_from_slice(&self.emb_scratch);
++
++        let mut tape = std::mem::take(&mut self.tape);
++        tape.clear();
++        let use_nax = self.use_nax;
++        let x_cur = self.scratch.x_cur.as_buf();
++        let x_norm = self.scratch.x_norm.as_buf();
++        let x_h = self.scratch.x_h.as_buf();
++        let x_sum = self.scratch.x_sum.as_buf();
++        let q_buf = self.scratch.q.as_buf();
++        let k_buf = self.scratch.k.as_buf();
++        let v_buf = self.scratch.v.as_buf();
++        let g_buf = self.scratch.g.as_buf();
++        let attn_out = self.scratch.attn_out.as_buf();
++        let attn_proj = self.scratch.attn_proj.as_buf();
++        let mlp_gate = self.scratch.mlp_gate.as_buf();
++        let mlp_up = self.scratch.mlp_up.as_buf();
++        let mlp_out = self.scratch.mlp_out.as_buf();
++        let shared_gate = self.scratch.shared_gate.as_buf();
++        let shared_up = self.scratch.shared_up.as_buf();
++        let shared_out = self.scratch.shared_out.as_buf();
++        let shared_h = self.scratch.shared_h.as_buf();
++        let shared_sum = self.scratch.shared_sum.as_buf();
++        let dense_h = self.scratch.dense_h.as_buf();
++        let dense_sum = self.scratch.dense_sum.as_buf();
++        let moe_out = self.scratch.moe_out.as_buf();
++        let route_logits = self.scratch.route_logits.as_buf();
++        let top_ids = self.scratch.top_ids.as_buf();
++        let top_wts = self.scratch.top_wts.as_buf();
++        let moe_mid = self.scratch.moe_mid.as_buf();
++        let moe_slot_out = self.scratch.moe_slot_out.as_buf();
++        let moe_sorted = self.scratch.moe_sorted.as_buf();
++        let moe_buckets = self.scratch.moe_buckets.as_buf();
++        let moe_bucket_meta = self.scratch.moe_bucket_meta.as_buf();
++        let part_ml = self.scratch.part_ml.as_buf();
++        let part_o = self.scratch.part_o.as_buf();
++
++        let mid_flags = 2u32 | 8u32 | 16u32 | 32u32 | 64u32; // resid_add | pre_norm | xh | xs | xnorm
++        let next_flags = 2u32 | 8u32 | 16u32 | 32u32; // next attention only needs x_h/x_sum
++
++        // Entry RMSNorm for layer 0 (x_cur -> x_norm + prepped x_h/x_sum).
++        tape.post_pre_norm_xh(
++            None,
++            x_cur,
++            None,
++            Some(self.layers[0].input_norm.as_buf()),
++            Some(x_h),
++            Some(x_sum),
++            Some(x_norm),
++            None,
++            OpsPostPreNormXhParams {
++                count: count as u32,
++                dim: h as u32,
++                flags: 8 | 16 | 32,
++                tap_stride: 0,
++                tap_offset: 0,
++                post_eps: eps,
++                pre_eps: eps,
++                pad0: 0,
++            },
++        );
++
++        for li in 0..self.cfg.num_layers {
++            let layer = &self.layers[li];
++            let nq = layer.nq;
++            let hd = self.cfg.hd;
++            let is_sliding = layer.is_sliding;
++            let is_moe = layer.is_moe;
++            let post_norm = layer.post_norm.as_buf();
++            let q_norm = layer.q_norm.as_buf();
++            let k_norm = layer.k_norm.as_buf();
++            let q_proj = layer.q_proj;
++            let k_proj = layer.k_proj;
++            let v_proj = layer.v_proj;
++            let o_proj = layer.o_proj;
++            let g_proj = layer.g_proj;
++
++            // Attention QKV + gate projections consume prepped x_h/x_sum from the
++            // previous boundary (or entry) RMSNorm directly.
++            tape.project_multi_prepped(
++                &[
++                    (q_proj, q_buf),
++                    (k_proj, k_buf),
++                    (v_proj, v_buf),
++                    (g_proj, g_buf),
++                ],
++                x_norm,
++                x_h,
++                x_sum,
++                count,
++                use_nax,
++                true,
++            );
++            let invf = if is_sliding {
++                self.inv_freq_slide.as_buf()
++            } else {
++                self.inv_freq_full.as_buf()
++            };
++            let rotary = if is_sliding { self.rotary_slide } else { self.rotary_full };
++            let mscale = if is_sliding { 1.0 } else { 1.346_573_6 };
++            {
++                let cache = &self.kv[li];
++                let ap = self.attn_params(layer, cache, count, base_pos);
++                tape.qk_norm_rope_kv_laguna(
++                    q_buf,
++                    k_buf,
++                    v_buf,
++                    q_norm,
++                    k_norm,
++                    invf,
++                    cache.k.as_buf(),
++                    cache.v.as_buf(),
++                    OpsLagunaKvParams {
++                        count: count as u32,
++                        nq: nq as u32,
++                        nk: self.cfg.nk as u32,
++                        head_dim: hd as u32,
++                        base_pos: base_pos as u32,
++                        rotary_dim: rotary as u32,
++                        sliding: if is_sliding { self.cfg.sliding_window as u32 } else { 0 },
++                        kv_cap: cache.cap as u32,
++                        eps,
++                        mscale,
++                    },
++                );
++                tape.attn_flash(
++                    q_buf,
++                    cache.k.as_buf(),
++                    cache.v.as_buf(),
++                    None,
++                    None,
++                    None,
++                    None,
++                    None,
++                    None,
++                    attn_out,
++                    Some(part_ml),
++                    Some(part_o),
++                    ap,
++                );
++            }
++            tape.softplus_head_gate_prep_xh(attn_out, g_buf, x_h, x_sum, count, nq, hd);
++            tape.project_with_prepped_xh(
++                o_proj,
++                attn_out,
++                x_h,
++                x_sum,
++                attn_proj,
++                count,
++                use_nax,
++                true,
++            );
++
++            // x_cur += o_proj ; mlp input = post_attention_layernorm(x_cur)
++            // -> x_norm (f32) + x_h/x_sum (prepped) in ONE launch.
++            tape.post_pre_norm_xh(
++                Some(attn_proj),
++                x_cur,
++                None,
++                Some(post_norm),
++                Some(x_h),
++                Some(x_sum),
++                Some(x_norm),
++                None,
++                OpsPostPreNormXhParams {
++                    count: count as u32,
++                    dim: h as u32,
++                    flags: mid_flags,
++                    tap_stride: 0,
++                    tap_offset: 0,
++                    post_eps: eps,
++                    pre_eps: eps,
++                    pad0: 0,
++                },
++            );
++
++            let mlp_res = if !is_moe {
++                let (gp, up, dp) = (
++                    self.layers[li].gate_proj.unwrap(),
++                    self.layers[li].up_proj.unwrap(),
++                    self.layers[li].down_proj.unwrap(),
++                );
++                tape.project_multi_prepped(
++                    &[(gp, mlp_gate), (up, mlp_up)],
++                    x_norm,
++                    x_h,
++                    x_sum,
++                    count,
++                    use_nax,
++                    true,
++                );
++                tape.swiglu_to_xh(
++                    mlp_gate,
++                    mlp_up,
++                    dense_h,
++                    Some(dense_sum),
++                    None,
++                    count,
++                    self.cfg.inter,
++                );
++                tape.project_with_prepped_xh(
++                    dp,
++                    mlp_gate,
++                    dense_h,
++                    dense_sum,
++                    mlp_out,
++                    count,
++                    use_nax,
++                    true,
++                );
++                mlp_out
++            } else {
++                let router = self.layers[li].router_proj.unwrap();
++                let router_bias = self.layers[li].router_bias.as_ref().unwrap().as_buf();
++                let sg = self.layers[li].shared_gate.unwrap();
++                let su = self.layers[li].shared_up.unwrap();
++                let sd = self.layers[li].shared_down.unwrap();
++                let planes = self.experts.planes[li].as_ref().unwrap().as_buf();
++                // Shared expert consumes prepped mlp input x_h/x_sum directly.
++                tape.project_multi_prepped(
++                    &[(sg, shared_gate), (su, shared_up)],
++                    x_norm,
++                    x_h,
++                    x_sum,
++                    count,
++                    use_nax,
++                    true,
++                );
++                tape.swiglu_to_xh(
++                    shared_gate,
++                    shared_up,
++                    shared_h,
++                    Some(shared_sum),
++                    None,
++                    count,
++                    self.cfg.shared_inter,
++                );
++                tape.project_with_prepped_xh(
++                    sd,
++                    shared_gate,
++                    shared_h,
++                    shared_sum,
++                    shared_out,
++                    count,
++                    use_nax,
++                    true,
++                );
++                // Router logits (8-bit affine projection; legacy path).
++                tape.project(
++                    router,
++                    x_norm,
++                    crate::ops::OpsBuf::NULL,
++                    crate::ops::OpsBuf::NULL,
++                    route_logits,
++                    count,
++                    false,
++                );
++                tape.moe_route(
++                    route_logits,
++                    Some(router_bias),
++                    top_ids,
++                    top_wts,
++                    OpsRouteParams {
++                        count: count as u32,
++                        n_experts: self.cfg.n_experts as u32,
++                        top_k: self.cfg.top_k as u32,
++                        use_sigmoid: 1,
++                        has_bias: 1,
++                        route_scale: self.cfg.routed_scale,
++                    },
++                );
++                // Routed top-k experts.
++                let slots = count * self.cfg.top_k;
++                let grid_buckets = if count <= 4 {
++                    slots.min(self.cfg.n_experts)
++                } else {
++                    (self.cfg.n_experts + slots / 8).min(slots)
++                };
++                let moe_p = OpsMoeParams {
++                    count: count as u32,
++                    top_k: self.cfg.top_k as u32,
++                    hidden: h as u32,
++                    inter: self.cfg.moe_inter as u32,
++                    fmt: 2,
++                    act_mode: 0,
++                    gate_cap: 0.0,
++                    up_cap: 0.0,
++                    n_experts: self.cfg.n_experts as u32,
++                    fixed_buckets: 0,
++                    tile_m: 0,
++                    fuse_flags: 64,
++                    norm_eps: eps,
++                    conv_inv_scale: 0.0,
++                    pad0: 0,
++                    pad1: MOE_MID_SCALE.to_bits(),
++                };
++                if count == 1 {
++                    tape.moe_run_decode_fused(
++                        x_norm,
++                        top_ids,
++                        top_wts,
++                        planes,
++                        moe_mid,
++                        moe_out,
++                        None,
++                        None,
++                        None,
++                        moe_p,
++                    );
++                } else if count < 64 {
++                    tape.moe_run_grouped_small(
++                        x_norm,
++                        x_h,
++                        None,
++                        None,
++                        None,
++                        None,
++                        top_ids,
++                        top_wts,
++                        planes,
++                        moe_mid,
++                        moe_slot_out,
++                        moe_out,
++                        moe_sorted,
++                        moe_buckets,
++                        Some(moe_bucket_meta),
++                        grid_buckets,
++                        moe_p,
++                    );
++                } else {
++                    tape.moe_run(
++                        x_norm,
++                        top_ids,
++                        top_wts,
++                        planes,
++                        moe_mid,
++                        Some(moe_slot_out),
++                        moe_out,
++                        Some(moe_sorted),
++                        Some(moe_buckets),
++                        Some(moe_bucket_meta),
++                        grid_buckets,
++                        moe_p,
++                    );
++                }
++                // shared_out += routed ; return as the sublayer output for the fused boundary.
++                tape.add_resid(shared_out, moe_out, count * h);
++                shared_out
++            };
++
++            if li + 1 < self.cfg.num_layers {
++                let next_norm = self.layers[li + 1].input_norm.as_buf();
++                tape.post_pre_norm_xh(
++                    Some(mlp_res),
++                    x_cur,
++                    None,
++                    Some(next_norm),
++                    Some(x_h),
++                    Some(x_sum),
++                    Some(x_norm),
++                    None,
++                    OpsPostPreNormXhParams {
++                        count: count as u32,
++                        dim: h as u32,
++                        flags: next_flags,
++                        tap_stride: 0,
++                        tap_offset: 0,
++                        post_eps: eps,
++                        pre_eps: eps,
++                        pad0: 0,
++                    },
++                );
++            } else {
++                // Final residual add; final RMSNorm runs on the last token after the loop.
++                tape.post_pre_norm_xh(
++                    Some(mlp_res),
++                    x_cur,
++                    None,
++                    None,
++                    None,
++                    None,
++                    None,
++                    None,
++                    OpsPostPreNormXhParams {
++                        count: count as u32,
++                        dim: h as u32,
++                        flags: 2,
++                        tap_stride: 0,
++                        tap_offset: 0,
++                        post_eps: eps,
++                        pre_eps: eps,
++                        pad0: 0,
++                    },
++                );
++            }
++        }
++        // Final norm + lm_head on the last token only.
++        let head_in = self.scratch.head_in.as_buf();
++        tape.rms_norm(
++            x_cur.at((count - 1) * h * 4),
++            None,
++            Some(self.final_norm.as_buf()),
++            head_in,
++            1,
++            h,
++            eps,
++            0.0,
++        );
++        tape.prep_half_sum(head_in, x_h, x_sum, 1, h);
++        let logits_buf = self.scratch.logits.as_buf();
++        let fused_greedy = emit_greedy && !need_logits;
++        if fused_greedy {
++            tape.lm_head_greedy_prepped(
++                self.head,
++                head_in,
++                Some(x_h),
++                Some(x_sum),
++                self.scratch.win_ids.as_buf(),
++                self.scratch.win_vals.as_buf(),
++                logits_buf,
++                self.cfg.vocab,
++                self.cfg.vocab,
++                0.0,
++            );
++        } else {
++            tape.project_with_prepped_xh(
++                self.head,
++                head_in,
++                x_h,
++                x_sum,
++                logits_buf,
++                1,
++                use_nax,
++                true,
++            );
++        }
++        let res = tape.execute(gpu, &self.experts.slab_handles);
++        self.tape = tape;
++        res?;
++
++        let greedy = if emit_greedy {
++            if fused_greedy {
++                let tiles = (self.cfg.vocab + 511) / 512;
++                let win_ids = self.scratch.win_ids.as_slice::<u32>(tiles);
++                let win_vals = self.scratch.win_vals.as_slice::<f32>(tiles);
++                let mut best = f32::MIN;
++                let mut best_id = 0usize;
++                for (&i, &v) in win_ids.iter().zip(win_vals.iter()) {
++                    let idx = i as usize;
++                    if idx < self.cfg.vocab && v.is_finite() && (v > best || (v == best && idx < best_id)) {
++                        best = v;
++                        best_id = idx;
++                    }
++                }
++                if !best.is_finite() {
++                    return Err("laguna non-finite logits".into());
++                }
++                Some(best_id as u32)
++            } else {
++                let logits_slice = self.scratch.logits.as_slice::<f32>(self.cfg.vocab);
++                let mut best = f32::MIN;
++                let mut best_id = 0usize;
++                for (i, &v) in logits_slice.iter().enumerate() {
++                    if v.is_finite() && v > best {
++                        best = v;
++                        best_id = i;
++                    }
++                }
++                if !best.is_finite() {
++                    return Err("laguna non-finite logits".into());
++                }
++                Some(best_id as u32)
++            }
++        } else {
++            None
++        };
++        let logits = if need_logits {
++            self.scratch.logits.as_slice::<f32>(self.cfg.vocab).to_vec()
++        } else {
++            Vec::new()
++        };
++        Ok((logits, greedy))
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 81bca3e..82fd6ca 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -11,6 +11,7 @@ pub mod harness;
+ pub mod hf;
+ mod inkling2;
+ pub mod kv_store;
++mod laguna;
+ mod linear;
+ mod lora;
+ mod prism;
+diff --git a/src/ops.rs b/src/ops.rs
+index 345d6f1..e44ed9f 100644
+--- a/src/ops.rs
++++ b/src/ops.rs
+@@ -379,6 +379,21 @@ pub(crate) struct OpsQkRopeKvParams {
+     pub v_norm_eps: f32,
+ }
+ 
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(crate) struct OpsLagunaKvParams {
++    pub count: u32,
++    pub nq: u32,
++    pub nk: u32,
++    pub head_dim: u32,
++    pub base_pos: u32,
++    pub rotary_dim: u32,
++    pub sliding: u32,
++    pub kv_cap: u32,
++    pub eps: f32,
++    pub mscale: f32,
++}
++
+ #[repr(C)]
+ #[derive(Clone, Copy, Default)]
+ pub(crate) struct OpsPostPreNormXhParams {
+@@ -471,6 +486,7 @@ pub(crate) union OpsParamsUnion {
+     pub moe_run_lora: OpsMoeRunLoraParams,
+     pub qk_rope_kv: OpsQkRopeKvParams,
+     pub post_pre: OpsPostPreNormXhParams,
++    pub laguna_kv: OpsLagunaKvParams,
+ }
+ 
+ #[repr(C)]
+@@ -527,6 +543,10 @@ const OP_QK_ROPE_KV_WRITE: u32 = 37;
+ const OP_POST_PRE_NORM_XH: u32 = 38;
+ const OP_SWIGLU_TO_XH: u32 = 39;
+ const OP_AFFINE4_SWIGLU: u32 = 40;
++const OP_QK_NORM_ROPE_LAGUNA: u32 = 41;
++const OP_SOFTPLUS_HEAD_GATE: u32 = 42;
++const OP_SOFTPLUS_PREP_XH: u32 = 43;
++const OP_QK_NORM_ROPE_KV_LAGUNA: u32 = 44;
+ 
+ unsafe extern "C" {
+     fn emlx_ops_buf_new(handle: *mut c_void, bytes: usize, shared: bool) -> *mut c_void;
+@@ -1915,6 +1935,100 @@ impl OpsTape {
+         self.cmds.push(c);
+     }
+ 
++    /// Laguna per-head Q/K RMSNorm followed by partial/full half-split RoPE using
++    /// a precomputed `inv_freq` table (length `rotary_dim / 2`).
++    #[allow(clippy::too_many_arguments)]
++    pub fn qk_norm_rope_laguna(
++        &mut self,
++        buf: OpsBuf,
++        gamma: OpsBuf,
++        inv_freq: OpsBuf,
++        count: usize,
++        n_heads: usize,
++        head_dim: usize,
++        rotary_dim: usize,
++        base_pos: usize,
++        eps: f32,
++        mscale: f32,
++    ) {
++        let mut c = Self::blank(OP_QK_NORM_ROPE_LAGUNA);
++        c.b[0] = buf;
++        c.b[1] = gamma;
++        c.b[2] = inv_freq;
++        c.p = OpsParamsUnion {
++            qk_rope: OpsQkRopeParams {
++                count: count as u32,
++                n_heads: n_heads as u32,
++                head_dim: head_dim as u32,
++                base_pos: base_pos as u32,
++                has_norm: 1,
++                eps,
++                rope_theta: mscale,
++                pad0: rotary_dim as u32,
++            },
++        };
++        self.cmds.push(c);
++    }
++
++    /// Multiply attention output `[count, n_heads, head_dim]` per head by
++    /// `softplus(gate[count, n_heads])` (Laguna per-head attention gating).
++    pub fn softplus_head_gate(
++        &mut self,
++        out: OpsBuf,
++        gate: OpsBuf,
++        count: usize,
++        n_heads: usize,
++        head_dim: usize,
++    ) {
++        let mut c = Self::blank(OP_SOFTPLUS_HEAD_GATE);
++        c.b[0] = out;
++        c.b[1] = gate;
++        c.p = OpsParamsUnion {
++            qk_rope: OpsQkRopeParams {
++                count: count as u32,
++                n_heads: n_heads as u32,
++                head_dim: head_dim as u32,
++                base_pos: 0,
++                has_norm: 0,
++                eps: 0.0,
++                rope_theta: 0.0,
++                pad0: 0,
++            },
++        };
++        self.cmds.push(c);
++    }
++
++    /// Laguna attention-output softplus per-head gate + FP16 x_h / FP32 group-64 x_sum prep.
++    pub fn softplus_head_gate_prep_xh(
++        &mut self,
++        attn: OpsBuf,
++        gate: OpsBuf,
++        out_h: OpsBuf,
++        out_sum: OpsBuf,
++        count: usize,
++        n_heads: usize,
++        head_dim: usize,
++    ) {
++        let mut c = Self::blank(OP_SOFTPLUS_PREP_XH);
++        c.b[0] = attn;
++        c.b[1] = gate;
++        c.b[2] = out_h;
++        c.b[3] = out_sum;
++        c.p = OpsParamsUnion {
++            qk_rope: OpsQkRopeParams {
++                count: count as u32,
++                n_heads: n_heads as u32,
++                head_dim: head_dim as u32,
++                base_pos: 0,
++                has_norm: 0,
++                eps: 0.0,
++                rope_theta: 0.0,
++                pad0: 0,
++            },
++        };
++        self.cmds.push(c);
++    }
++
+     /// Vectorized `silu(gate) * up` (`total_elems` must be a multiple of 4).
+     pub fn swiglu_mul(&mut self, gate: OpsBuf, up: OpsBuf, out: OpsBuf, total_elems: usize) {
+         let mut c = Self::blank(OP_SWIGLU_MUL);
+@@ -2152,6 +2266,33 @@ impl OpsTape {
+         self.cmds.push(c);
+     }
+ 
++    /// Laguna fused Q/K RMSNorm+RoPE and FP16 KV write.
++    #[allow(clippy::too_many_arguments)]
++    pub fn qk_norm_rope_kv_laguna(
++        &mut self,
++        q_buf: OpsBuf,
++        k_buf: OpsBuf,
++        v_buf: OpsBuf,
++        q_gamma: OpsBuf,
++        k_gamma: OpsBuf,
++        inv_freq: OpsBuf,
++        k_cache: OpsBuf,
++        v_cache: OpsBuf,
++        params: OpsLagunaKvParams,
++    ) {
++        let mut c = Self::blank(OP_QK_NORM_ROPE_KV_LAGUNA);
++        c.b[0] = q_buf;
++        c.b[1] = k_buf;
++        c.b[2] = v_buf;
++        c.b[3] = q_gamma;
++        c.b[4] = k_gamma;
++        c.b[5] = inv_freq;
++        c.b[6] = k_cache;
++        c.b[7] = v_cache;
++        c.p = OpsParamsUnion { laguna_kv: params };
++        self.cmds.push(c);
++    }
++
+     /// Single-launch fused boundary: optional post-RMSNorm -> optional residual add ->
+     /// optional interleaved tap capture -> optional pre-RMSNorm -> direct `x_h` + `x_sum` + optional `x_norm`.
+     #[allow(clippy::too_many_arguments)]
 diff --git a/src/qwen35.rs b/src/qwen35.rs
 index 1507214..b497cd6 100644
 --- a/src/qwen35.rs
@@ -219,10 +2746,333 @@ index 1507214..b497cd6 100644
  }
  
 diff --git a/src/server.rs b/src/server.rs
-index 6d7c6f2..75dfda2 100644
+index 6d7c6f2..752dbb0 100644
 --- a/src/server.rs
 +++ b/src/server.rs
-@@ -4025,9 +4025,38 @@ struct SharedState {
+@@ -526,6 +526,7 @@ impl ChatFormatter {
+             TemplateKind::Inkling2 => "inkling2",
+             TemplateKind::MuseGlimmer => "muse_glimmer",
+             TemplateKind::DeepSeekV41 => "deepseek_v41",
++            TemplateKind::Laguna => "laguna",
+             TemplateKind::Raw => "raw",
+         }
+     }
+@@ -612,6 +613,7 @@ enum TemplateKind {
+     Inkling2,
+     MuseGlimmer,
+     DeepSeekV41,
++    Laguna,
+     Raw,
+ }
+ 
+@@ -661,6 +663,8 @@ struct ChatTokenizer {
+     ds_system: Option<u32>,
+     ds_user: Option<u32>,
+     ds_assistant: Option<u32>,
++    laguna_bos: Option<u32>,
++    laguna_end: Option<u32>,
+ }
+ 
+ impl ChatTokenizer {
+@@ -725,9 +729,13 @@ impl ChatTokenizer {
+         let ds_eos = tokenizer.token_to_id("<｜end▁of▁sentence｜>");
+         let ds_system = tokenizer.token_to_id("<｜System｜>");
+         let ds_user = tokenizer.token_to_id("<｜User｜>");
+-        let ds_assistant = tokenizer.token_to_id("<｜Assistant｜>");
++        let ds_assistant = tokenizer.token_to_id("<｜tool▁outputs▁end｜>");
++        let laguna_bos = tokenizer.token_to_id("〈|EOS|〉");
++        let laguna_end = tokenizer.token_to_id("</assistant>");
+ 
+-        let kind = if model_type.starts_with("deepseek_")
++        let kind = if model_type == "laguna" && laguna_bos.is_some() && laguna_end.is_some() {
++            TemplateKind::Laguna
++        } else if model_type.starts_with("deepseek_")
+             && ds_user.is_some()
+             && ds_assistant.is_some()
+         {
+@@ -822,6 +830,8 @@ impl ChatTokenizer {
+             ds_system,
+             ds_user,
+             ds_assistant,
++            laguna_bos,
++            laguna_end,
+         })
+     }
+ 
+@@ -890,6 +900,7 @@ impl ChatTokenizer {
+             || (self.kind == TemplateKind::MuseGlimmer
+                 && (self.muse_eot == Some(id) || self.muse_end_of_text == Some(id)))
+             || (self.kind == TemplateKind::DeepSeekV41 && self.ds_eos == Some(id))
++            || (self.kind == TemplateKind::Laguna && self.laguna_end == Some(id))
+     }
+ 
+     fn extra_eos_ids(&self) -> Vec<u32> {
+@@ -916,6 +927,13 @@ impl ChatTokenizer {
+                 }
+             }
+         }
++        if self.kind == TemplateKind::Laguna {
++            if let Some(id) = self.laguna_end {
++                if !out.contains(&id) {
++                    out.push(id);
++                }
++            }
++        }
+         out
+     }
+ 
+@@ -2025,6 +2043,112 @@ impl ChatTokenizer {
+                 }
+                 initial_think_close = if thinking { Some("</think>") } else { None };
+             }
++            TemplateKind::Laguna => {
++                // Exact Laguna-XS-2.1 `chat_template.jinja` (poolside_v1) rendering.
++                let thinking = !matches!(effort, "off" | "none");
++                if let Some(bos) = self.laguna_bos {
++                    ids.push(bos);
++                }
++                let mut sys_msg = String::new();
++                let mut start_idx = 0usize;
++                if let Some(first) = messages.first() {
++                    if first.role == "system" || first.role == "developer" {
++                        sys_msg = first.content.clone();
++                        start_idx = 1;
++                    }
++                }
++                if !extra_sys.is_empty() {
++                    if !sys_msg.is_empty() {
++                        sys_msg.push_str("\n\n");
++                    }
++                    sys_msg.push_str(extra_sys.trim_start_matches('\n'));
++                }
++                if !sys_msg.trim().is_empty() || !effective_tools.is_empty() {
++                    let mut sys = String::from("<system>\n");
++                    if !sys_msg.trim().is_empty() {
++                        sys.push('\n');
++                        sys.push_str(sys_msg.trim_end());
++                    }
++                    if !effective_tools.is_empty() {
++                        sys.push_str("\n\n### Tools\n\n");
++                        sys.push_str(&render_laguna_tools(effective_tools, thinking));
++                    }
++                    sys.push_str("\n</system>\n");
++                    ids.extend(self.encode_plain(&sys)?);
++                    boundaries.push(ids.len());
++                }
++                for msg in &messages[start_idx..] {
++                    match msg.role.as_str() {
++                        "system" | "developer" => {
++                            ids.extend(self.encode_plain(&format!(
++                                "<system>\n{}\n</system>\n",
++                                msg.content
++                            ))?);
++                        }
++                        "user" => {
++                            ids.extend(self.encode_plain(&format!(
++                                "<user>\n{}\n</user>\n",
++                                msg.content
++                            ))?);
++                        }
++                        "assistant" => {
++                            let mut content = msg.content.clone();
++                            let mut reasoning = msg.reasoning.clone();
++                            if content.contains("</think>") {
++                                if reasoning.is_empty() {
++                                    let before = content.split("</think>").next().unwrap_or("");
++                                    let before = before.trim_end_matches('\n');
++                                    let r = before.rsplit_once("<think>")
++                                        .map(|(_, rhs)| rhs)
++                                        .unwrap_or(before);
++                                    reasoning = r.trim_start_matches('\n').to_owned();
++                                }
++                                content = content.split("</think>").nth(1)
++                                    .unwrap_or("")
++                                    .trim_start_matches('\n')
++                                    .to_owned();
++                            }
++                            let mut body = String::from("<assistant>\n");
++                            if !reasoning.is_empty() {
++                                body.push_str("<think>");
++                                body.push('\n');
++                                body.push_str(reasoning.trim());
++                                body.push('\n');
++                                body.push_str("</think>");
++                                body.push('\n');
++                            } else {
++                                body.push_str("</think>");
++                                body.push('\n');
++                            }
++                            if !content.trim().is_empty() {
++                                body.push_str(content.trim());
++                                body.push('\n');
++                            }
++                            if !msg.tool_calls.is_empty() {
++                                body.push_str(&render_laguna_tool_calls(&msg.tool_calls));
++                            }
++                            body.push_str("</assistant>\n");
++                            ids.extend(self.encode_plain(&body)?);
++                        }
++                        "tool" => {
++                            ids.extend(self.encode_plain(&format!(
++                                "<tool_response>\n{}\n</tool_response>\n",
++                                msg.content
++                            ))?);
++                        }
++                        other => return Err(format!("unsupported message role: {other}")),
++                    }
++                    boundaries.push(ids.len());
++                }
++                ids.extend(self.encode_plain("<assistant>\n")?);
++                if thinking {
++                    ids.extend(self.encode_plain("<think>")?);
++                    initial_think_close = Some("</think>");
++                } else {
++                    ids.extend(self.encode_plain("</think>")?);
++                    initial_think_close = None;
++                }
++            }
+             TemplateKind::Raw => {
+                 let mut text = String::new();
+                 if !extra_sys.is_empty() {
+@@ -2183,6 +2307,51 @@ fn render_mistral_tool_calls_json(calls: &[ToolCall]) -> String {
+     Value::Array(arr).to_string()
+ }
+ 
++fn render_laguna_tools(tools: &[ToolSpec], thinking: bool) -> String {
++    let mut out = String::from("You may call functions to assist with the user query.\nAll available function signatures are listed below:\n<available_tools>\n");
++    for t in tools {
++        let obj = json!({
++            "type": "function",
++            "function": {
++                "name": t.name,
++                "description": t.description,
++                "parameters": t.parameters,
++            }
++        });
++        out.push_str(&obj.to_string());
++        out.push('\n');
++    }
++    out.push_str("</available_tools>\n\n");
++    if thinking {
++        out.push_str("Wrap your thinking in ' thinking', '</think>' tags, followed by a function call. For each function call, return an unescaped XML-like object with function name and arguments within '<tool_call>' and '</tool_call>' tags, like here:\n thinking your thoughts here </think>\n<tool_call>function-name\n<arg_key>argument-key</arg_key>\n<arg_value>value-of-argument-key</arg_value>\n</tool_call>");
++    } else {
++        out.push_str("For each function call, return an unescaped XML-like object with function name and arguments within '<tool_call>' and '</tool_call>' tags, like here:\n<tool_call>function-name\n<arg_key>argument-key</arg_key>\n<arg_value>value-of-argument-key</arg_value>\n</tool_call>");
++    }
++    out
++}
++
++fn render_laguna_tool_calls(calls: &[ToolCall]) -> String {
++    let mut out = String::new();
++    for call in calls {
++        out.push_str("<tool_call>");
++        out.push_str(&call.name);
++        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&call.arguments_json) {
++            for (k, v) in map {
++                out.push_str("<arg_key>");
++                out.push_str(&k);
++                out.push_str("</arg_key>\n<arg_value>");
++                match v {
++                    Value::String(s) => out.push_str(&s),
++                    other => out.push_str(&other.to_string()),
++                }
++                out.push_str("</arg_value>\n");
++            }
++        }
++        out.push_str("</tool_call>\n");
++    }
++    out
++}
++
+ fn render_qwen_tools(tools: &[ToolSpec]) -> String {
+     let mut out = String::from(
+         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+@@ -2393,6 +2562,51 @@ fn parse_tool_call_body_typed(
+             return out;
+         }
+     }
++    // 1b. Laguna / poolside_v1 XML format:
++    //     `<tool_call>NAME\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>...</tool_call>`
++    if trimmed.contains("<arg_key>") || trimmed.contains("<arg_value>") {
++        let first_tag = trimmed
++            .find("<arg_key>")
++            .or_else(|| trimmed.find("<arg_value>"))
++            .unwrap_or(trimmed.len());
++        let name = trimmed[..first_tag].trim().to_owned();
++        if name.is_empty() {
++            return Vec::new();
++        }
++        let str_keys = tool_string_params.and_then(|m| m.get(&name));
++        let mut args = Map::new();
++        let mut pre = trimmed;
++        while let Some(kstart) = pre.find("<arg_key>") {
++            pre = &pre[kstart + "<arg_key>".len()..];
++            let Some(kend) = pre.find("</arg_key>") else {
++                return Vec::new();
++            };
++            let key = pre[..kend].trim().to_owned();
++            pre = &pre[kend + "</arg_key>".len()..];
++            let Some(vstart) = pre.find("<arg_value>") else {
++                return Vec::new();
++            };
++            pre = &pre[vstart + "<arg_value>".len()..];
++            let Some(vend) = pre.find("</arg_value>") else {
++                return Vec::new();
++            };
++            let raw_val = &pre[..vend];
++            let force_string = str_keys.is_some_and(|s| s.contains(&key));
++            let val = if force_string {
++                Value::String(raw_val.to_owned())
++            } else {
++                serde_json::from_str::<Value>(raw_val.trim())
++                    .unwrap_or_else(|_| Value::String(raw_val.to_owned()))
++            };
++            args.insert(key, val);
++            pre = &pre[vend + "</arg_value>".len()..];
++        }
++        return vec![ToolCall {
++            id: next_id(),
++            name,
++            arguments_json: Value::Object(args).to_string(),
++        }];
++    }
+     // 2. JSON object or array fallback: {"name": "...", "arguments": {...}} or [{...}, ...]
+     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+         return tool_calls_from_json_value(&val, next_id);
+@@ -2480,7 +2694,32 @@ fn find_xml_tool_call_end(buf: &str) -> Option<usize> {
+             find_unquoted_tag(trimmed, "</tool_call>").map(|p| lead + p)
+         }
+     } else {
+-        buf.find("</tool_call>")
++        // Laguna / poolside_v1 (`NAME<arg_key>...<arg_value>...`) and generic raw text:
++        // skip `</tool_call>` occurrences inside `<arg_value>...</arg_value>` payloads.
++        let mut i = lead;
++        while i < buf.len() {
++            let rest = &buf[i..];
++            if rest.starts_with("<arg_value>") {
++                let after = i + "<arg_value>".len();
++                let end = buf[after..].find("</arg_value>")?;
++                i = after + end + "</arg_value>".len();
++            } else {
++                let next_val = rest.find("<arg_value>");
++                let next_close = rest.find("</tool_call>");
++                match (next_val, next_close) {
++                    (Some(v), Some(c)) => {
++                        if c < v {
++                            return Some(i + c);
++                        }
++                        i += v;
++                    }
++                    (Some(v), None) => i += v,
++                    (None, Some(c)) => return Some(i + c),
++                    (None, None) => return None,
++                }
++            }
++        }
++        None
+     }
+ }
+ 
+@@ -4025,9 +4264,38 @@ struct SharedState {
      active_single_prefill: Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>,
      /// True iff the listening socket is bound strictly to a loopback address (`127.0.0.1` / `::1`).
      bound_loopback: bool,
@@ -261,7 +3111,7 @@ index 6d7c6f2..75dfda2 100644
      fn next_id(&self) -> u64 {
          self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1
      }
-@@ -4508,6 +4537,12 @@ impl Server {
+@@ -4508,6 +4776,12 @@ impl Server {
                  let mut prewarm_cursor = (0usize, 0usize);
                  loop {
                      let cmds = if sched.is_empty() && prewarm_planes.is_empty() {
@@ -274,7 +3124,7 @@ index 6d7c6f2..75dfda2 100644
                          q_thread.wait_and_drain()
                      } else {
                          q_thread.drain_nonblocking()
-@@ -4763,6 +4798,8 @@ impl Server {
+@@ -4763,6 +5037,8 @@ impl Server {
              kv_store,
              active_single_prefill: shared_prefill_cancel,
              bound_loopback: addr.ip().is_loopback(),
@@ -283,7 +3133,23 @@ index 6d7c6f2..75dfda2 100644
          });
  
          Ok(Self {
-@@ -4963,6 +5000,9 @@ struct HttpRequest {
+@@ -4846,6 +5122,7 @@ impl Server {
+             TemplateKind::Inkling2 => "inkling2",
+             TemplateKind::MuseGlimmer => "muse_glimmer",
+             TemplateKind::DeepSeekV41 => "deepseek_v41",
++            TemplateKind::Laguna => "laguna",
+             TemplateKind::Raw => "raw",
+         }
+     }
+@@ -4871,6 +5148,7 @@ impl Server {
+                 | TemplateKind::Inkling2
+                 | TemplateKind::MuseGlimmer
+                 | TemplateKind::DeepSeekV41
++                | TemplateKind::Laguna
+         )
+     }
+ 
+@@ -4963,6 +5241,9 @@ struct HttpRequest {
      method: String,
      path: String,
      body: Vec<u8>,
@@ -293,7 +3159,7 @@ index 6d7c6f2..75dfda2 100644
  }
  
  enum HttpReadErr {
-@@ -5026,6 +5066,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
+@@ -5026,6 +5307,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
      let mut content_length: Option<usize> = None;
      let mut chunked = false;
      let mut expect_continue = false;
@@ -301,7 +3167,7 @@ index 6d7c6f2..75dfda2 100644
  
      loop {
          let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
-@@ -5071,6 +5112,12 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
+@@ -5071,6 +5353,12 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
                          expect_continue = true;
                      }
                  }
@@ -314,7 +3180,7 @@ index 6d7c6f2..75dfda2 100644
                  _ => {}
              }
          }
-@@ -5162,7 +5209,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
+@@ -5162,7 +5450,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
          })?;
      }
  
@@ -323,7 +3189,23 @@ index 6d7c6f2..75dfda2 100644
  }
  
  fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
-@@ -5557,15 +5604,19 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
+@@ -5267,6 +5555,7 @@ fn model_card_json(state: &SharedState, id: &str) -> Value {
+             | TemplateKind::Inkling2
+             | TemplateKind::MuseGlimmer
+             | TemplateKind::DeepSeekV41
++            | TemplateKind::Laguna
+     );
+     let mut card = build_model_card_with_vision(
+         id,
+@@ -5441,6 +5730,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
+                 TemplateKind::Inkling2 => "inkling2",
+                 TemplateKind::MuseGlimmer => "muse_glimmer",
+                 TemplateKind::DeepSeekV41 => "deepseek_v41",
++                TemplateKind::Laguna => "laguna",
+                 TemplateKind::Raw => "raw",
+             };
+             let mut health = json!({
+@@ -5557,15 +5847,19 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
              write_json_response(&mut stream, 200, "OK", &model_card_json(&state, id));
          }
          ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
@@ -343,3 +3225,11 @@ index 6d7c6f2..75dfda2 100644
              handle_anthropic_messages(&mut stream, &req.body, &state);
          }
          ("POST", "/v1/messages/count_tokens") | ("POST", "/messages/count_tokens") => {
+@@ -5619,6 +5913,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
+                     TemplateKind::Inkling2 => "inkling2",
+                     TemplateKind::MuseGlimmer => "muse_glimmer",
+                     TemplateKind::DeepSeekV41 => "deepseek_v41",
++                    TemplateKind::Laguna => "laguna",
+                     TemplateKind::Raw => "raw",
+                 }
+                 .to_owned(),
