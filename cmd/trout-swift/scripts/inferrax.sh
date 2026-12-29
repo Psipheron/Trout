@@ -1,7 +1,7 @@
 #!/bin/bash
 # Manage Inferrax serving local models:
 #   qwen    -> Qwen3.5-9B-4bit               on 127.0.0.1:8082 (--cc 4, reserves 2 batch slots for Trout priority requests)
-#   laguna  -> Laguna-XS-2.1-4bit            on 127.0.0.1:8083 (--cc 1, native Inferrax hybrid-attn + 256-expert MoE + DFlash draft)
+#   laguna  -> Laguna-XS-2.1-4bit            on 127.0.0.1:8083 (--cc 2, native Inferrax hybrid-attn + 256-expert MoE + DFlash draft)
 #   glimmer -> Muse-Glimmer-1.5-30B-MLX-4bit on 127.0.0.1:8081 (+ DFlash2 draft; optional heavy coding/escalation)
 # Usage: scripts/inferrax.sh [start|stop|status|logs] [qwen|laguna|glimmer|all]   (default: all = qwen + laguna)
 # Note: 'glimmer' and 'laguna' each load ~17-18 GiB of weights; don't start glimmer alongside qwen+laguna.
@@ -33,13 +33,15 @@ LAGUNA_EFFORT="${LAGUNA_EFFORT:-low}"
 QWEN_MAX_MODEL_LEN="${QWEN_MAX_MODEL_LEN:-32k}"
 GLIMMER_MAX_MODEL_LEN="${GLIMMER_MAX_MODEL_LEN:-32k}"
 LAGUNA_MAX_MODEL_LEN="${LAGUNA_MAX_MODEL_LEN:-32k}"
-# Single Qwen with 4 batch slots: normal clients are capped at 2 active
-# requests in the patched server, reserving 2 slots for priority requests from
-# Trout (conductor + classifier), so the conductor is never queued behind
-# OpenCode/Smelt. Glimmer stays at 1 (large weights).
+# Qwen keeps 4 batch slots with normal clients serialized to 1 active request,
+# reserving the remaining slots for priority requests from Trout (conductor +
+# classifier), so the conductor is never queued behind OpenCode/Smelt.
+# Laguna runs cc 2: decoders allocate KV lazily per admitted request, so idle
+# slots cost nothing; two concurrent normal clients (e.g. interactive OpenCode +
+# automated task) are allowed. Glimmer stays at 1 (large weights).
 QWEN_CC="${QWEN_CC:-4}"
 GLIMMER_CC="${GLIMMER_CC:-1}"
-LAGUNA_CC="${LAGUNA_CC:-1}"
+LAGUNA_CC="${LAGUNA_CC:-2}"
 # Qwen: fp16 keeps the NAX flash-prefill fast path (INT8 uses the generic flash
 # kernel and is ~3-5x slower on cold prompts; set QWEN_KV_CACHE=int8 if you
 # prefer lower KV memory over prefill speed).

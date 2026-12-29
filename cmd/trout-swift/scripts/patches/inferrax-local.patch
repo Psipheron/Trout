@@ -4011,7 +4011,7 @@ index b422073..ca348ce 100644
          let vocab = decoder.vocab_size() as u32;
          let head = decoder.head().to_owned();
 diff --git a/src/server.rs b/src/server.rs
-index 6d7c6f2..752dbb0 100644
+index 6d7c6f2..2862465 100644
 --- a/src/server.rs
 +++ b/src/server.rs
 @@ -526,6 +526,7 @@ impl ChatFormatter {
@@ -4337,7 +4337,7 @@ index 6d7c6f2..752dbb0 100644
      }
  }
  
-@@ -4025,9 +4264,38 @@ struct SharedState {
+@@ -4025,9 +4264,42 @@ struct SharedState {
      active_single_prefill: Arc<Mutex<Option<(String, Arc<AtomicBool>)>>>,
      /// True iff the listening socket is bound strictly to a loopback address (`127.0.0.1` / `::1`).
      bound_loopback: bool,
@@ -4360,11 +4360,15 @@ index 6d7c6f2..752dbb0 100644
  }
  
  impl SharedState {
-+    /// Normal clients are serialized to a single active request so the
-+    /// remaining `max_sequences - 1` batch slots are reserved for priority
-+    /// requests (Trout's conductor/classifier).
++    /// Normal clients are serialized to a single active request when the server
++    /// has spare batch slots to reserve for priority requests (Trout's conductor).
++    /// Small `--cc 2` servers (e.g. Laguna) allow both slots to normal traffic.
 +    fn acquire_normal_slot(&self) -> NormalSlot<'_> {
-+        let limit = 1usize;
++        let limit = if self.config.max_sequences <= 2 {
++            self.config.max_sequences.max(1)
++        } else {
++            1
++        };
 +        let mut active = self.normal_active.lock().unwrap_or_else(|e| e.into_inner());
 +        while *active >= limit {
 +            active = self.normal_cv.wait(active).unwrap_or_else(|e| e.into_inner());
@@ -4376,7 +4380,7 @@ index 6d7c6f2..752dbb0 100644
      fn next_id(&self) -> u64 {
          self.next_req_id.fetch_add(1, Ordering::Relaxed) + 1
      }
-@@ -4508,6 +4776,12 @@ impl Server {
+@@ -4508,6 +4780,12 @@ impl Server {
                  let mut prewarm_cursor = (0usize, 0usize);
                  loop {
                      let cmds = if sched.is_empty() && prewarm_planes.is_empty() {
@@ -4389,7 +4393,7 @@ index 6d7c6f2..752dbb0 100644
                          q_thread.wait_and_drain()
                      } else {
                          q_thread.drain_nonblocking()
-@@ -4763,6 +5037,8 @@ impl Server {
+@@ -4763,6 +5041,8 @@ impl Server {
              kv_store,
              active_single_prefill: shared_prefill_cancel,
              bound_loopback: addr.ip().is_loopback(),
@@ -4398,7 +4402,7 @@ index 6d7c6f2..752dbb0 100644
          });
  
          Ok(Self {
-@@ -4846,6 +5122,7 @@ impl Server {
+@@ -4846,6 +5126,7 @@ impl Server {
              TemplateKind::Inkling2 => "inkling2",
              TemplateKind::MuseGlimmer => "muse_glimmer",
              TemplateKind::DeepSeekV41 => "deepseek_v41",
@@ -4406,7 +4410,7 @@ index 6d7c6f2..752dbb0 100644
              TemplateKind::Raw => "raw",
          }
      }
-@@ -4871,6 +5148,7 @@ impl Server {
+@@ -4871,6 +5152,7 @@ impl Server {
                  | TemplateKind::Inkling2
                  | TemplateKind::MuseGlimmer
                  | TemplateKind::DeepSeekV41
@@ -4414,7 +4418,7 @@ index 6d7c6f2..752dbb0 100644
          )
      }
  
-@@ -4963,6 +5241,9 @@ struct HttpRequest {
+@@ -4963,6 +5245,9 @@ struct HttpRequest {
      method: String,
      path: String,
      body: Vec<u8>,
@@ -4424,7 +4428,7 @@ index 6d7c6f2..752dbb0 100644
  }
  
  enum HttpReadErr {
-@@ -5026,6 +5307,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
+@@ -5026,6 +5311,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
      let mut content_length: Option<usize> = None;
      let mut chunked = false;
      let mut expect_continue = false;
@@ -4432,7 +4436,7 @@ index 6d7c6f2..752dbb0 100644
  
      loop {
          let remaining = MAX_HEADER_BYTES.saturating_sub(header_bytes);
-@@ -5071,6 +5353,12 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
+@@ -5071,6 +5357,12 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
                          expect_continue = true;
                      }
                  }
@@ -4445,7 +4449,7 @@ index 6d7c6f2..752dbb0 100644
                  _ => {}
              }
          }
-@@ -5162,7 +5450,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
+@@ -5162,7 +5454,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErr>
          })?;
      }
  
@@ -4454,7 +4458,7 @@ index 6d7c6f2..752dbb0 100644
  }
  
  fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
-@@ -5267,6 +5555,7 @@ fn model_card_json(state: &SharedState, id: &str) -> Value {
+@@ -5267,6 +5559,7 @@ fn model_card_json(state: &SharedState, id: &str) -> Value {
              | TemplateKind::Inkling2
              | TemplateKind::MuseGlimmer
              | TemplateKind::DeepSeekV41
@@ -4462,7 +4466,7 @@ index 6d7c6f2..752dbb0 100644
      );
      let mut card = build_model_card_with_vision(
          id,
-@@ -5441,6 +5730,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
+@@ -5441,6 +5734,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                  TemplateKind::Inkling2 => "inkling2",
                  TemplateKind::MuseGlimmer => "muse_glimmer",
                  TemplateKind::DeepSeekV41 => "deepseek_v41",
@@ -4470,7 +4474,7 @@ index 6d7c6f2..752dbb0 100644
                  TemplateKind::Raw => "raw",
              };
              let mut health = json!({
-@@ -5557,15 +5847,19 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
+@@ -5557,15 +5851,19 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
              write_json_response(&mut stream, 200, "OK", &model_card_json(&state, id));
          }
          ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
@@ -4490,7 +4494,7 @@ index 6d7c6f2..752dbb0 100644
              handle_anthropic_messages(&mut stream, &req.body, &state);
          }
          ("POST", "/v1/messages/count_tokens") | ("POST", "/messages/count_tokens") => {
-@@ -5619,6 +5913,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
+@@ -5619,6 +5917,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<SharedState>) {
                      TemplateKind::Inkling2 => "inkling2",
                      TemplateKind::MuseGlimmer => "muse_glimmer",
                      TemplateKind::DeepSeekV41 => "deepseek_v41",

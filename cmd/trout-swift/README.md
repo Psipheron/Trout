@@ -285,7 +285,7 @@ second model copy:
 | Port | Model | Extra flags | Footprint |
 | --- | --- | --- | --- |
 | `127.0.0.1:8082` | `Qwen3.5-9B-4bit` (conductor + general) | `--effort off` `--cc 4` `--prefix-cache-entries 2` | ~4.3–7 GiB |
-| `127.0.0.1:8083` | `Laguna-XS-2.1-4bit` (OpenCode/Smelt coding) | `--effort low` `--cc 1` `--kv-cache fp16` `--prefix-cache-entries 2` `--draft ~/.omlx/models/Laguna-XS-2.1-DFlash` | ~20–24 GiB |
+| `127.0.0.1:8083` | `Laguna-XS-2.1-4bit` (OpenCode/Smelt coding) | `--effort low` `--cc 2` `--kv-cache fp16` `--prefix-cache-entries 2` `--draft ~/.omlx/models/Laguna-XS-2.1-DFlash` | ~20–28 GiB |
 | `127.0.0.1:8081` | `Muse-Glimmer-1.5-30B-MLX-4bit` (optional escalation) | `--kv-cache int8 --draft …assistant --effort low --cc 1` | ~17–22 GiB |
 
 All use `--plain --max-model-len 32k --prefix-cache-disk-size 0` and expose
@@ -341,12 +341,15 @@ post-attention/MLP residual+RMSNorm boundaries, vectorized affine4 MoE
 encode/decode kernels, float32 MoE slot accumulation with scaled FP16 mid
 buffers (for >6e5 outlier activations), and fused greedy lm_head argmax.
 
-**Memory safety.** Inferrax reserves a full `max-model-len` KV cache per active
-request; its default of `--cc 8` with `131k` context multiplied into ~59 GiB
+**Memory safety.** Qwen's attention state reserves its context per active
+request; the old default of `--cc 8` with `131k` context multiplied into ~59 GiB
 peak (OOM) when OpenCode sent concurrent/long prompts. The script therefore
-pins `32k` context, `--cc 1` for Laguna/Glimmer and one Qwen server at `--cc 4`
-where normal clients are serialized to 1 active request (3 batch slots reserved
-for priority requests). In
+pins `32k` context and one Qwen server at `--cc 4` where normal clients are
+serialized to 1 active request (3 batch slots reserved for priority requests).
+Laguna decoder/KV state is allocated lazily per admitted request (sliding-window
+KV is fixed ~120 MB/decoder, global KV grows from 256 to the request's actual
+context), so `--cc 2` does not reserve 2×32k KV up front; memory rises only for
+requests actually in flight. Glimmer stays at `--cc 1`. In
 addition a local patch to the Inferrax source (saved at `scripts/patches/inferrax-local.patch`,
 applied to `~/.local/bin/inferrax`; original binary kept as
 `inferrax.orig-0.1.1`) does these things:
@@ -398,9 +401,11 @@ target; `start conductor`/`stop conductor` are aliases for `qwen`.
 large "Cached Files" number is mostly the memory-mapped model safetensors; it
 is reclaimable file cache, not an app leak.
 
-If you also run an interactive OpenCode TUI while Trout runs coding tasks,
-both share Laguna's single batch slot (`--cc 1`); close the interactive TUI
-if a Trout coding task needs the full slot.
+Laguna runs `--cc 2`; decoder/KV buffers are allocated lazily per admitted
+request (sliding-window KV is fixed ~120 MB/decoder, global KV grows only to
+the request's actual context), so idle slots have no KV preallocation cost.
+Interactive OpenCode and an automated Trout task can run concurrently; memory
+rises only with the requests actually in flight.
 
 To rebuild the patched binary from upstream:
 
