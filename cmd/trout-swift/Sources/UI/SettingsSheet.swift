@@ -9,6 +9,7 @@ final class SettingsContentView: FlippedView {
     let nightlyField = makeTextField(placeholder: "23:00", font: Theme.font(12.5, mono: true))
     let workDirField = makeTextField(placeholder: "~/.task-agent/projects", font: Theme.font(12, mono: true))
     let localURLField = makeTextField(placeholder: "http://localhost:11434", font: Theme.font(12, mono: true))
+    let appearanceControl = NSSegmentedControl(labels: ["System", "Light", "Dark"], trackingMode: .selectOne, target: nil, action: nil)
     let providerPopup = NSPopUpButton()
     let modelField = makeTextField(placeholder: "Model name", font: Theme.font(12, mono: true))
     let apiKeyField = NSSecureTextField()
@@ -66,11 +67,12 @@ final class SettingsContentView: FlippedView {
         emailModePopup.font = Theme.font(12.5)
         emailProviderPopup.addItems(withTitles: ["SMTP", "Gmail"])
         emailProviderPopup.font = Theme.font(12.5)
-        for c in [daemonMode, voiceBackend] {
+        for c in [daemonMode, voiceBackend, appearanceControl] {
             c.segmentStyle = .rounded
             c.controlSize = .regular
         }
         daemonMode.selectedSegment = DaemonMode.allCases.firstIndex(of: cfg.daemonMode) ?? 0
+        appearanceControl.selectedSegment = ["system": 0, "light": 1, "dark": 2][cfg.appearance] ?? 0
         voiceBackend.selectedSegment = cfg.voiceBackend == "pocket" ? 1 : 0
 
         nightlyField.stringValue = cfg.nightlyTime
@@ -255,7 +257,8 @@ final class SettingsContentView: FlippedView {
     }
 
     private func generalCard() -> NSView {
-        card("Background agents", "Controls the built-in scheduler when “Agents auto-run” is enabled in the header.", rows: [
+        card("General", "Controls the built-in scheduler and window appearance. Theme changes apply when you save.", rows: [
+            row("Appearance", appearanceControl),
             row("Mode", daemonMode),
             row("Run at", well(nightlyField, width: 110), extra: makeLabel("Only used in nightly mode", font: Theme.font(11), color: Theme.textMuted)),
             row("Work dir", well(workDirField)),
@@ -357,6 +360,7 @@ final class SettingsContentView: FlippedView {
         new.nightlyTime = nightlyField.stringValue.trimmingCharacters(in: .whitespaces)
         new.workDir = workDirField.stringValue.trimmingCharacters(in: .whitespaces)
         new.localURL = localURLField.stringValue.trimmingCharacters(in: .whitespaces)
+        new.appearance = ["system", "light", "dark"][max(0, min(2, appearanceControl.selectedSegment))]
         new.provider = providerNames[max(0, min(providerNames.count - 1, providerPopup.indexOfSelectedItem))]
         new.model = modelField.stringValue.trimmingCharacters(in: .whitespaces)
         new.apiKey = apiKeyField.stringValue

@@ -9,6 +9,10 @@ enum SnapshotTool {
         let dir = URL(fileURLWithPath: outputDir)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let model = AppModel()
+        if let env = ProcessInfo.processInfo.environment["TROUT_APPEARANCE"], !env.isEmpty {
+            model.config.appearance = env
+        }
+        Theme.apply(model.config.appearance)
         model.config.voiceEnabled = false
         model.autoRunEnabled = false
 
@@ -52,6 +56,11 @@ enum SnapshotTool {
             model.openTask(task.id)
             settle()
             capture("03-detail")
+            if ProcessInfo.processInfo.environment["TROUT_SNAPSHOT_CHANGES"] == "1" {
+                root.showChangesTabForSnapshot()
+                settle()
+                capture("03b-changes")
+            }
             model.closeDetail()
             settle()
         }

@@ -31,16 +31,19 @@ final class AmbientBackgroundView: NSView {
     private let sheen = CAGradientLayer()
     private var orbs: [CAGradientLayer] = []
     private var installed = false
-    private let specs: [OrbSpec] = [
-        OrbSpec(color: Theme.accent, center: CGPoint(x: 0.12, y: 0.14), radius: 0.82, alpha: 0.16,
-                dx: 72, dy: 46, duration: 27),
-        OrbSpec(color: Theme.accentMid, center: CGPoint(x: 0.90, y: 0.12), radius: 0.72, alpha: 0.14,
-                dx: -62, dy: 54, duration: 32),
-        OrbSpec(color: Theme.cyan, center: CGPoint(x: 0.78, y: 0.88), radius: 0.62, alpha: 0.12,
-                dx: -54, dy: -44, duration: 29),
-        OrbSpec(color: Theme.accentDeep, center: CGPoint(x: 0.18, y: 0.88), radius: 0.68, alpha: 0.11,
-                dx: 58, dy: -40, duration: 36),
-    ]
+    private var specs: [OrbSpec] {
+        let boost: CGFloat = Theme.isDark ? 1.45 : 1.0
+        return [
+            OrbSpec(color: Theme.accent, center: CGPoint(x: 0.12, y: 0.14), radius: 0.82, alpha: 0.16 * boost,
+                    dx: 72, dy: 46, duration: 27),
+            OrbSpec(color: Theme.accentMid, center: CGPoint(x: 0.90, y: 0.12), radius: 0.72, alpha: 0.14 * boost,
+                    dx: -62, dy: 54, duration: 32),
+            OrbSpec(color: Theme.cyan, center: CGPoint(x: 0.78, y: 0.88), radius: 0.62, alpha: 0.12 * boost,
+                    dx: -54, dy: -44, duration: 29),
+            OrbSpec(color: Theme.accentDeep, center: CGPoint(x: 0.18, y: 0.88), radius: 0.68, alpha: 0.11 * boost,
+                    dx: 58, dy: -40, duration: 36),
+        ]
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -50,11 +53,7 @@ final class AmbientBackgroundView: NSView {
         layer?.backgroundColor = Theme.windowBg.cgColor
 
         base.type = .axial
-        base.colors = [
-            NSColor(hex: 0xF8F7FE).cgColor,
-            NSColor(hex: 0xF3F8FF).cgColor,
-            NSColor(hex: 0xFBF5FF).cgColor,
-        ]
+        base.colors = [Theme.ambientA.cgColor, Theme.ambientB.cgColor, Theme.ambientC.cgColor]
         base.locations = [0, 0.52, 1]
         base.startPoint = CGPoint(x: 0.08, y: 0)
         base.endPoint = CGPoint(x: 0.92, y: 1)
@@ -76,10 +75,11 @@ final class AmbientBackgroundView: NSView {
         }
 
         sheen.type = .axial
+        let sheenPeak: CGFloat = Theme.isDark ? 0.07 : 0.22
         sheen.colors = [
             NSColor.white.withAlphaComponent(0).cgColor,
-            NSColor.white.withAlphaComponent(0.22).cgColor,
-            Theme.cyan.withAlphaComponent(0.08).cgColor,
+            NSColor.white.withAlphaComponent(sheenPeak).cgColor,
+            Theme.cyan.withAlphaComponent(Theme.isDark ? 0.13 : 0.08).cgColor,
             NSColor.white.withAlphaComponent(0).cgColor,
         ]
         sheen.locations = [0, 0.34, 0.62, 1]
@@ -843,9 +843,10 @@ final class RadialPlasmaView: NSView {
         context.saveGState()
         context.addPath(disc)
         context.clip()
+        let discTop = Theme.isDark ? NSColor(hex: 0x232B40).cgColor : NSColor.white.cgColor
+        let discBottom = Theme.isDark ? NSColor(hex: 0x101827, alpha: 0.9).cgColor : NSColor(hex: 0xDCE6FF, alpha: 0.78).cgColor
         if let grad = CGGradient(colorsSpace: colorSpace,
-                                 colors: [NSColor.white.cgColor,
-                                          NSColor(hex: 0xDCE6FF, alpha: 0.78).cgColor] as CFArray,
+                                 colors: [discTop, discBottom] as CFArray,
                                  locations: [0, 1]) {
             context.drawRadialGradient(grad, startCenter: center, startRadius: 0,
                                        endCenter: center, endRadius: maxR, options: [])

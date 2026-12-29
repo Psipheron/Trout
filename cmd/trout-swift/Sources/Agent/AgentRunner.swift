@@ -181,6 +181,35 @@ final class AgentRunner {
         }
     }
 
+    /// Finds an explicit `~/...` or `/...` directory mentioned in a task and
+    /// uses it when the classifier left projectPath empty. If the mention is a
+    /// file path, its parent directory is used.
+    static func explicitDirectory(in task: Task) -> String? {
+        var texts = [task.title, task.description]
+        if let lastUser = task.comments.last(where: { $0.author == "user" })?.body { texts.append(lastUser) }
+        let fm = FileManager.default
+        let pattern = "(?:~|/)[A-Za-z0-9._+@%/-]+"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        for text in texts {
+            let ns = text as NSString
+            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                var raw = ns.substring(with: m.range)
+                while let last = raw.last, ".,:;)]}\"'".contains(last) { raw.removeLast() }
+                guard !raw.isEmpty else { continue }
+                let expanded = Paths.expandPath(raw)
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: expanded, isDirectory: &isDir) {
+                    if isDir.boolValue { return URL(fileURLWithPath: expanded).standardizedFileURL.path }
+                    let parent = URL(fileURLWithPath: expanded).deletingLastPathComponent().path
+                    var pDir: ObjCBool = false
+                    if fm.fileExists(atPath: parent, isDirectory: &pDir), pDir.boolValue { return parent }
+                }
+            }
+        }
+        return nil
+    }
+
     // MARK: - Native coding sessions
 
     private func runNativeCoding(task: Task, config: Config) async {
@@ -189,8 +218,12 @@ final class AgentRunner {
         var project = task.projectPath.trimmingCharacters(in: .whitespacesAndNewlines)
         var isDir: ObjCBool = false
         if project.isEmpty || !fm.fileExists(atPath: project, isDirectory: &isDir) || !isDir.boolValue {
-            let configured = config.effectiveWorkDir
-            if !configured.isEmpty { project = configured }
+            if let explicit = Self.explicitDirectory(in: task) {
+                project = explicit
+            } else {
+                let configured = config.effectiveWorkDir
+                if !configured.isEmpty { project = configured }
+            }
         }
         if !project.isEmpty, !project.hasPrefix("/") {
             project = Paths.expandPath(project)
@@ -289,8 +322,12 @@ final class AgentRunner {
         var project = task.projectPath.trimmingCharacters(in: .whitespacesAndNewlines)
         var isDir: ObjCBool = false
         if project.isEmpty || !fm.fileExists(atPath: project, isDirectory: &isDir) || !isDir.boolValue {
-            let configured = config.effectiveWorkDir
-            if !configured.isEmpty { project = configured }
+            if let explicit = Self.explicitDirectory(in: task) {
+                project = explicit
+            } else {
+                let configured = config.effectiveWorkDir
+                if !configured.isEmpty { project = configured }
+            }
         }
         if !project.isEmpty, !project.hasPrefix("/") {
             project = Paths.expandPath(project)
@@ -390,8 +427,12 @@ final class AgentRunner {
         var project = task.projectPath.trimmingCharacters(in: .whitespacesAndNewlines)
         var isDir: ObjCBool = false
         if project.isEmpty || !fm.fileExists(atPath: project, isDirectory: &isDir) || !isDir.boolValue {
-            let configured = config.effectiveWorkDir
-            if !configured.isEmpty { project = configured }
+            if let explicit = Self.explicitDirectory(in: task) {
+                project = explicit
+            } else {
+                let configured = config.effectiveWorkDir
+                if !configured.isEmpty { project = configured }
+            }
         }
         if !project.isEmpty, !project.hasPrefix("/") {
             project = Paths.expandPath(project)

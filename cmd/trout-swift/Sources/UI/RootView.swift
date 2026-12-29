@@ -113,6 +113,10 @@ final class RootView: NSView {
         terminalOverlay?.sendText(text)
     }
 
+    func showChangesTabForSnapshot() {
+        (currentScreen as? TaskDetailScreen)?.showChangesTabForSnapshot()
+    }
+
     private func updateTerminal() {
         if model.showTerminal {
             let cwd = model.terminalCWD.isEmpty ? model.config.effectiveWorkDir : model.terminalCWD

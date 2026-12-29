@@ -484,11 +484,15 @@ SSE tokens/reasoning appear in a live output card; once a tool call is parsed,
 the live row settles into a running tool card with output/status and the next
 stream begins. Generated artifacts are filtered from the worktree review, and
 Apply/Discard show confirmation dialogs with change counts. Coding task detail
-has **Conversation / Changes** tabs: the Changes tab lists live file diffs from
-the task worktree (or sandbox change set / direct git working tree) with colored
-additions, deletions, and refresh/apply/discard controls. The header health
+has a compact top-right **Changes / Conversation** toggle: the Changes view lists
+live file diffs from the task worktree, sandbox change set, direct git working
+tree, or (for non-git workspaces) agent-written files reconstructed from
+timeline write/edit tool records and comment file lists, with colored additions,
+deletions, and refresh/apply/discard controls. The header health
 pill shows Qwen/Laguna reachability and active/cc slots, with a popover for
-model, memory, DFlash acceptance, and prefix-cache telemetry.
+model, memory, DFlash acceptance, and prefix-cache telemetry. **Settings →
+General → Appearance** offers System / Light / Dark; the palette, ambient
+aurora, plasma discs, cards, and sheets switch live after saving.
 
 The native agent **auto-compacts** its conversation before each model call:
 when the estimated history exceeds 75% of `coding_context_tokens` (default

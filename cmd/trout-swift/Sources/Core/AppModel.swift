@@ -504,6 +504,14 @@ final class AppModel: ObservableObject {
         cfg.save()
         let old = config
         config = cfg
+        if old.appearance != cfg.appearance {
+            Theme.apply(cfg.appearance)
+            // Let the Settings sheet finish its close handler before rebuilding
+            // the root view with the new palette.
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .troutAppearanceChanged, object: nil)
+            }
+        }
         registerHotkey()
         if old.voiceBackend != cfg.voiceBackend || old.voiceName != cfg.voiceName || old.voiceSocket != cfg.voiceSocket || old.voiceBinary != cfg.voiceBinary {
             if voiceConnected || cfg.voiceEnabled { connectVoice(force: true) }

@@ -493,6 +493,10 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         refresh()
     }
 
+    func showChangesTabForSnapshot() {
+        selectDetailTab(1)
+    }
+
     private func selectDetailTab(_ index: Int) {
         let next = index == 1 ? 1 : 0
         guard next != selectedDetailTab else { return }
@@ -1156,10 +1160,114 @@ enum TaskDiffLoader {
                 if !result.files.isEmpty { return result }
             }
         }
+        // Fallback for non-git workspaces: reconstruct changes from the coding
+        // timeline's write/edit tool records and the files listed on comments.
+        let agentFiles = loadAgentFiles(task: task, projectDir: project)
+        if !agentFiles.isEmpty {
+            result.files = agentFiles
+            let dirName = project.isEmpty ? "workspace" : project
+            result.source = "agent-written files · \(dirName)"
+            return result
+        }
         if result.source.isEmpty, !task.projectPath.isEmpty {
             result.source = URL(fileURLWithPath: task.projectPath).lastPathComponent
         }
         return result
+    }
+
+    private static func loadAgentFiles(task: Task, projectDir: String) -> [TaskDiffFile] {
+        let baseDir = projectDir.isEmpty ? Paths.defaultWorkspace.path : projectDir
+        func resolve(_ raw: String) -> String {
+            let p = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if p.hasPrefix("~") { return URL(fileURLWithPath: Paths.expandPath(p)).standardizedFileURL.path }
+            if p.hasPrefix("/") { return URL(fileURLWithPath: p).standardizedFileURL.path }
+            return URL(fileURLWithPath: baseDir).appendingPathComponent(p).standardizedFileURL.path
+        }
+        func displayPath(_ abs: String) -> String {
+            let base = URL(fileURLWithPath: baseDir).standardizedFileURL.path
+            if abs.hasPrefix(base + "/") { return String(abs.dropFirst(base.count + 1)) }
+            return abs
+        }
+        var order: [String] = []
+        var infos: [String: (status: String, diff: String?, content: String?, old: String?, new: String?)] = [:]
+
+        func note(_ rawPath: String, status: String, diff: String?, content: String?, old: String?, new: String?) {
+            let p = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !p.isEmpty else { return }
+            let abs = resolve(p)
+            if infos[abs] == nil { order.append(abs) }
+            var cur = infos[abs] ?? (status, nil, nil, nil, nil)
+            if cur.status != "modified" || status == "modified" { cur.status = status }
+            if let diff, !diff.isEmpty { cur.diff = diff }
+            if let content, !content.isEmpty { cur.content = content }
+            if let old, !old.isEmpty { cur.old = old }
+            if let new, !new.isEmpty { cur.new = new }
+            infos[abs] = cur
+        }
+
+        let records = OpenCodeStore.load(taskID: task.id)
+        for rec in records where rec.kind == "tool" {
+            let tool = (rec.tool ?? "").lowercased()
+            let isWrite = ["write", "write_file", "writefile", "create_file"].contains(tool)
+            let isEdit = ["edit", "edit_file", "editfile", "patch", "apply_patch", "multi_edit", "multiedit"].contains(tool)
+            guard isWrite || isEdit else { continue }
+            guard let raw = rec.input, let data = raw.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            var path = ""
+            for key in ["path", "file_path", "filePath", "file"] {
+                if let s = obj[key] as? String, !s.isEmpty { path = s; break }
+            }
+            guard !path.isEmpty else { continue }
+            let content = obj["content"] as? String
+            let old = (obj["old_string"] as? String) ?? (obj["oldText"] as? String) ?? (obj["oldString"] as? String)
+            let new = (obj["new_string"] as? String) ?? (obj["newText"] as? String) ?? (obj["newString"] as? String)
+            note(path, status: isEdit ? "modified" : "added", diff: rec.diff, content: content, old: old, new: new)
+        }
+        for comment in task.comments {
+            for f in comment.files {
+                note(f, status: "added", diff: nil, content: nil, old: nil, new: nil)
+            }
+        }
+        guard !order.isEmpty else { return [] }
+
+        func unified(path: String, lines: [String], added: Bool) -> String {
+            let shown = lines.prefix(500)
+            var out = added ? "--- /dev/null\n+++ b/\(path)\n" : "--- a/\(path)\n+++ b/\(path)\n"
+            out += "@@ -0,0 +\(min(shown.count, 9999)) @@\n"
+            for line in shown { out += "+" + line + "\n" }
+            if lines.count > shown.count { out += "… (\(lines.count - shown.count) more lines)\n" }
+            return out
+        }
+        func editDiff(path: String, old: String, new: String) -> String {
+            var out = "--- a/\(path)\n+++ b/\(path)\n@@\n"
+            for line in old.components(separatedBy: "\n").prefix(200) { out += "-" + line + "\n" }
+            for line in new.components(separatedBy: "\n").prefix(200) { out += "+" + line + "\n" }
+            return out
+        }
+
+        var files: [TaskDiffFile] = []
+        for abs in order {
+            let shown = displayPath(abs)
+            let info = infos[abs]!
+            var diff = info.diff
+            var status = info.status
+            if diff == nil {
+                if let content = info.content {
+                    diff = unified(path: shown, lines: content.components(separatedBy: "\n"), added: true)
+                    status = "added"
+                } else if let old = info.old, let new = info.new {
+                    diff = editDiff(path: shown, old: old, new: new)
+                    status = "modified"
+                } else if let content = try? String(contentsOfFile: abs, encoding: .utf8) {
+                    diff = unified(path: shown, lines: content.components(separatedBy: "\n"), added: true)
+                    status = "added"
+                } else {
+                    diff = "(file not found at \(abs))"
+                }
+            }
+            files.append(TaskDiffFile(path: shown, status: status, diff: diff ?? ""))
+        }
+        return files
     }
 }
 

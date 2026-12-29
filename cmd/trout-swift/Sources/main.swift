@@ -5,10 +5,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = AppModel()
     private var window: NSWindow?
     private var rootView: RootView?
+    private var appearanceObserver: NSObjectProtocol?
+    private var systemThemeObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         buildMenu()
+        Theme.apply(model.config.appearance)
+
+        appearanceObserver = NotificationCenter.default.addObserver(forName: .troutAppearanceChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.rebuildRootView()
+        }
+        systemThemeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.model.config.appearance == "system" else { return }
+            Theme.apply("system")
+            self.rebuildRootView()
+        }
 
         let rect = NSRect(x: 0, y: 0, width: 1180, height: 780)
         let w = NSWindow(contentRect: rect,
@@ -34,6 +48,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    private func rebuildRootView() {
+        guard let w = window else { return }
+        let root = RootView(model: model)
+        w.backgroundColor = Theme.windowBg
+        w.contentView = root
+        rootView = root
+        w.makeFirstResponder(root)
+        w.displayIfNeeded()
+    }
 
     private func buildMenu() {
         let main = NSMenu()

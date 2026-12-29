@@ -1,6 +1,10 @@
 import AppKit
 import QuartzCore
 
+extension Notification.Name {
+    static let troutAppearanceChanged = Notification.Name("trout.appearance.changed")
+}
+
 extension NSColor {
     convenience init(hex: UInt32, alpha: CGFloat = 1) {
         let r = CGFloat((hex >> 16) & 0xFF) / 255
@@ -12,43 +16,61 @@ extension NSColor {
     var cg: CGColor { cgColor }
 }
 
-/// Quiet, light palette: warm-white surfaces, soft grey rules, and one
-/// vibrant violet-blue accent that echoes trout-voice's plasma ribbon.
+/// Adaptive palette: light surfaces in light mode, deep blue-black glass in
+/// dark mode, with the same violet/blue/magenta plasma accents tuned for each.
 enum Theme {
-    static let windowBg = NSColor(hex: 0xF6F7F9)
-    static let surface = NSColor.white
-    static let surfaceMuted = NSColor(hex: 0xFAFBFC)
-    static let glass = NSColor.white.withAlphaComponent(0.86)
-    static let glassStrong = NSColor.white.withAlphaComponent(0.94)
-    static let glassMuted = NSColor(hex: 0xFAFBFC, alpha: 0.76)
-    static let headerGlass = NSColor.white.withAlphaComponent(0.80)
-    static let footerGlass = NSColor.white.withAlphaComponent(0.82)
-    static let tabGlass = NSColor(hex: 0xFAFBFC, alpha: 0.64)
-    static let hover = NSColor(hex: 0xF1F3F7)
-    static let border = NSColor(hex: 0xE4E7ED)
-    static let borderStrong = NSColor(hex: 0xD4D9E2)
-    static let text = NSColor(hex: 0x1B2130)
-    static let textSecondary = NSColor(hex: 0x5C6678)
-    static let textMuted = NSColor(hex: 0x8F98A8)
-    static let textFaint = NSColor(hex: 0xB4BBC7)
-    // Enhanced accent palette: purple, blue, and magenta to match plasma animation colors
-    // Primary accent: purple (0x8038FA)
-    // Deep accent: magenta (0xA824DB)
-    // Mid accent: electric blue (0x296BFF)
-    // Soft accent: light purple tint
-    // Cyan: plasma cyan (0x29CCFF)
-    static let accent = NSColor(hex: 0x8038FA)
-    static let accentDeep = NSColor(hex: 0xA824DB)
-    static let accentSoft = NSColor(hex: 0xF5F0FF)
-    static let accentMid = NSColor(hex: 0x296BFF)
-    static let cyan = NSColor(hex: 0x29CCFF)
-    static let surfaceSelected = NSColor(hex: 0xF0E6FF)
-    static let success = NSColor(hex: 0x2C9F6B)
-    static let successSoft = NSColor(hex: 0xE7F5EE)
-    static let warning = NSColor(hex: 0xC2861B)
-    static let warningSoft = NSColor(hex: 0xFBF2E1)
-    static let danger = NSColor(hex: 0xCE4F68)
-    static let dangerSoft = NSColor(hex: 0xFBEDF0)
+    static var isDark: Bool = false
+
+    static func apply(_ raw: String) {
+        let app = NSApplication.shared
+        switch raw.lowercased() {
+        case "dark":
+            app.appearance = NSAppearance(named: .darkAqua)
+            isDark = true
+        case "light":
+            app.appearance = NSAppearance(named: .aqua)
+            isDark = false
+        default:
+            app.appearance = nil
+            isDark = app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+    }
+
+    private static func pick(_ light: NSColor, _ dark: NSColor) -> NSColor { isDark ? dark : light }
+
+    static var windowBg: NSColor { pick(NSColor(hex: 0xF6F7F9), NSColor(hex: 0x0F1117)) }
+    static var surface: NSColor { pick(.white, NSColor(hex: 0x171A23)) }
+    static var surfaceMuted: NSColor { pick(NSColor(hex: 0xFAFBFC), NSColor(hex: 0x1E222E)) }
+    static var glass: NSColor { pick(NSColor.white.withAlphaComponent(0.86), NSColor(hex: 0x181C27, alpha: 0.88)) }
+    static var glassStrong: NSColor { pick(NSColor.white.withAlphaComponent(0.94), NSColor(hex: 0x1A1E2A, alpha: 0.94)) }
+    static var glassMuted: NSColor { pick(NSColor(hex: 0xFAFBFC, alpha: 0.76), NSColor(hex: 0x1C202C, alpha: 0.80)) }
+    static var headerGlass: NSColor { pick(NSColor.white.withAlphaComponent(0.80), NSColor(hex: 0x141821, alpha: 0.84)) }
+    static var footerGlass: NSColor { pick(NSColor.white.withAlphaComponent(0.82), NSColor(hex: 0x141821, alpha: 0.88)) }
+    static var tabGlass: NSColor { pick(NSColor(hex: 0xFAFBFC, alpha: 0.64), NSColor(hex: 0x171B26, alpha: 0.72)) }
+    static var hover: NSColor { pick(NSColor(hex: 0xF1F3F7), NSColor(hex: 0x252B3A)) }
+    static var border: NSColor { pick(NSColor(hex: 0xE4E7ED), NSColor(hex: 0x2B3243)) }
+    static var borderStrong: NSColor { pick(NSColor(hex: 0xD4D9E2), NSColor(hex: 0x3B455A)) }
+    static var text: NSColor { pick(NSColor(hex: 0x1B2130), NSColor(hex: 0xF2F5FB)) }
+    static var textSecondary: NSColor { pick(NSColor(hex: 0x5C6678), NSColor(hex: 0xB9C2D4)) }
+    static var textMuted: NSColor { pick(NSColor(hex: 0x8F98A8), NSColor(hex: 0x8C96AA)) }
+    static var textFaint: NSColor { pick(NSColor(hex: 0xB4BBC7), NSColor(hex: 0x626C80)) }
+    static var accent: NSColor { pick(NSColor(hex: 0x8038FA), NSColor(hex: 0x9A66FF)) }
+    static var accentDeep: NSColor { pick(NSColor(hex: 0xA824DB), NSColor(hex: 0xC06CFF)) }
+    static var accentSoft: NSColor { pick(NSColor(hex: 0xF5F0FF), NSColor(hex: 0x2A1F45)) }
+    static var accentMid: NSColor { pick(NSColor(hex: 0x296BFF), NSColor(hex: 0x5C8DFF)) }
+    static var cyan: NSColor { pick(NSColor(hex: 0x29CCFF), NSColor(hex: 0x4CD7FF)) }
+    static var surfaceSelected: NSColor { pick(NSColor(hex: 0xF0E6FF), NSColor(hex: 0x30214F)) }
+    static var success: NSColor { pick(NSColor(hex: 0x2C9F6B), NSColor(hex: 0x4BC48D)) }
+    static var successSoft: NSColor { pick(NSColor(hex: 0xE7F5EE), NSColor(hex: 0x163326)) }
+    static var warning: NSColor { pick(NSColor(hex: 0xC2861B), NSColor(hex: 0xE0AC55)) }
+    static var warningSoft: NSColor { pick(NSColor(hex: 0xFBF2E1), NSColor(hex: 0x382C16)) }
+    static var danger: NSColor { pick(NSColor(hex: 0xCE4F68), NSColor(hex: 0xF07891)) }
+    static var dangerSoft: NSColor { pick(NSColor(hex: 0xFBEDF0), NSColor(hex: 0x3A1D28)) }
+
+    // Ambient aurora base wash.
+    static var ambientA: NSColor { pick(NSColor(hex: 0xF8F7FE), NSColor(hex: 0x111524)) }
+    static var ambientB: NSColor { pick(NSColor(hex: 0xF3F8FF), NSColor(hex: 0x0D1A2B)) }
+    static var ambientC: NSColor { pick(NSColor(hex: 0xFBF5FF), NSColor(hex: 0x1A1228)) }
 
     static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular, rounded: Bool = false, mono: Bool = false) -> NSFont {
         if mono {

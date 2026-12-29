@@ -202,6 +202,7 @@ struct Config: Codable, Equatable {
     var apiKey: String = ""
     var workDir: String = Paths.defaultWorkspace.path
     var localURL: String = "http://localhost:11434"
+    var appearance: String = "system" // system | light | dark
     var tabs: [TabConfig] = defaultTabs()
 
     var emailMode: EmailMode = .summaryOnly
@@ -258,6 +259,7 @@ struct Config: Codable, Equatable {
         case apiKey = "api_key"
         case workDir = "work_dir"
         case localURL = "local_url"
+        case appearance
         case emailMode = "email_mode"
         case emailProvider = "email_provider"
         case fromAddr = "from_addr"
@@ -312,6 +314,8 @@ struct Config: Codable, Equatable {
         apiKey = c.decodeString(.apiKey)
         workDir = (try? c.decodeIfPresent(String.self, forKey: .workDir)) ?? d.workDir
         localURL = (try? c.decodeIfPresent(String.self, forKey: .localURL)) ?? d.localURL
+        let appearanceRaw = ((try? c.decodeIfPresent(String.self, forKey: .appearance)) ?? d.appearance).lowercased()
+        appearance = ["light", "dark"].contains(appearanceRaw) ? appearanceRaw : "system"
         if let tabs = try? c.decodeIfPresent([TabConfig].self, forKey: .tabs), !tabs.isEmpty {
             self.tabs = normalizeTabs(tabs)
         } else {
