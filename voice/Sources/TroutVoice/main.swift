@@ -8,7 +8,7 @@ import Foundation
 // trout-voice: a small, local audio sidecar for Trout's Conductor tab.
 //
 // Trout (Go) owns the conversation, task/calendar tools, and cloud LLM calls.
-// This process owns the microphone, Parakeet streaming ASR, and PocketTTS, and
+// This process owns the microphone, Parakeet Unified streaming ASR, and PocketTTS, and
 // speaks a newline-delimited JSON protocol over a Unix domain socket:
 //
 //   Swift -> Go  {"type":"partial","text":"..."}
@@ -252,9 +252,12 @@ struct SpeechItem {
 
 final class VoiceService: @unchecked Sendable {
     private let server: VoiceSocketServer
-    // 160 ms chunks keep partials responsive; 800 ms of sustained silence is
-    // enough to confirm end-of-utterance without making the user wait.
-    private let asr = StreamingEouAsrManager(chunkSize: .ms160, eouDebounceMs: 800)
+    // Parakeet Unified 0.6B streaming [70,7,7] = 1.12 s latency: English with
+    // punctuation/capitalization and much stronger accuracy than the previous
+    // 120M EOU model. End-of-utterance is detected from mic energy below.
+    private let asr = StreamingUnifiedAsrManager(
+        config: UnifiedConfig(leftFrames: 70, chunkFrames: 7, rightFrames: 7)
+    )
     private let pocketTTS: PocketTtsManager?
     private let kokoroTTS: KokoroAneManager?
     private let backend: String
@@ -291,12 +294,6 @@ final class VoiceService: @unchecked Sendable {
     private let pumpLock = NSLock()
     private var buffersYielded = 0
     private var buffersProcessed = 0
-
-    // A re-arm runs in its own task after each end-of-utterance. The hotkey
-    // must let it finish before it resets or finalizes the recognizer, or a
-    // late re-arm could replay old audio into the next dictation.
-    private let rearmLock = NSLock()
-    private var pendingRearm: Task<Void, Never>?
 
     // Snapshot sent to a newly connected Trout so reconnects to a warm helper
     // immediately recover microphone/TTS state instead of waiting for a ready
@@ -351,23 +348,20 @@ final class VoiceService: @unchecked Sendable {
     }
 
     private func bootstrap() async {
-        emitStatus("loading", "loading Parakeet EOU…")
+        emitStatus("loading", "loading Parakeet Unified…")
         setStatus(loading: true, mic: false, tts: false)
         do {
             try await asr.loadModels()
         } catch {
-            emitError("could not load Parakeet EOU: \(error)")
+            emitError("could not load Parakeet Unified: \(error)")
             // Without ASR there is no voice sidecar. Exit so Trout's next
             // reconnect spawns a fresh helper instead of talking to a dead one.
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { exit(1) }
             return
         }
 
-        await asr.setPartialCallback { [weak self] text in
+        await asr.setPartialTranscriptCallback { [weak self] text in
             self?.handlePartial(text)
-        }
-        await asr.setEouCallback { [weak self] text in
-            self?.handleEndOfUtterance(text)
         }
 
         emitStatus("loading", "starting microphone…")
@@ -415,7 +409,7 @@ final class VoiceService: @unchecked Sendable {
             setStatus(loading: false, tts: false)
             vlog("\(backend) TTS unavailable: \(error)")
             emitStatus("listening", "voice output unavailable: \(error)")
-            emit(WireEvent(type: "ready", state: "input-only", message: "voice input ready, TTS unavailable", backend: backend, caps: ["bands", "dictate", "prewarm"]))
+            emit(WireEvent(type: "ready", state: "input-only", message: "voice input ready, TTS unavailable", backend: backend, caps: ["bands", "dictate", "prewarm", "unified"]))
             return
         }
 
@@ -423,10 +417,10 @@ final class VoiceService: @unchecked Sendable {
         vlog("voice ready (microphone: \(micStarted))")
         if micStarted {
             emitStatus("listening", "microphone live")
-            emit(WireEvent(type: "ready", state: "listening", message: "voice ready", backend: backend, caps: ["bands", "dictate", "prewarm"]))
+            emit(WireEvent(type: "ready", state: "listening", message: "voice ready", backend: backend, caps: ["bands", "dictate", "prewarm", "unified"]))
         } else {
             emitStatus("ready", "TTS ready, microphone unavailable")
-            emit(WireEvent(type: "ready", state: "ready", message: "voice output ready, microphone unavailable", backend: backend, caps: ["bands", "dictate", "prewarm"]))
+            emit(WireEvent(type: "ready", state: "ready", message: "voice output ready, microphone unavailable", backend: backend, caps: ["bands", "dictate", "prewarm", "unified"]))
         }
     }
 
@@ -458,13 +452,13 @@ final class VoiceService: @unchecked Sendable {
         case (true, true):
             let active = micIsEnabled()
             emitStatus(active ? "listening" : "paused", active ? "microphone live" : "microphone paused")
-            emit(WireEvent(type: "ready", state: active ? "listening" : "paused", message: active ? "voice ready" : "voice ready (mic paused)", backend: backend, caps: ["bands", "dictate", "prewarm"]))
+            emit(WireEvent(type: "ready", state: active ? "listening" : "paused", message: active ? "voice ready" : "voice ready (mic paused)", backend: backend, caps: ["bands", "dictate", "prewarm", "unified"]))
         case (true, false):
             emitStatus("listening", "voice output unavailable")
-            emit(WireEvent(type: "ready", state: "input-only", message: "voice input ready, TTS unavailable", backend: backend, caps: ["bands", "dictate", "prewarm"]))
+            emit(WireEvent(type: "ready", state: "input-only", message: "voice input ready, TTS unavailable", backend: backend, caps: ["bands", "dictate", "prewarm", "unified"]))
         case (false, true):
             emitStatus("ready", "microphone unavailable")
-            emit(WireEvent(type: "ready", state: "ready", message: "voice output ready, microphone unavailable", backend: backend, caps: ["bands", "dictate", "prewarm"]))
+            emit(WireEvent(type: "ready", state: "ready", message: "voice output ready, microphone unavailable", backend: backend, caps: ["bands", "dictate", "prewarm", "unified"]))
         case (false, false):
             emitError("voice unavailable")
         }
@@ -506,7 +500,7 @@ final class VoiceService: @unchecked Sendable {
     // MARK: ASR callbacks
 
     private func handlePartial(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.normalizeTranscript(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         emit(WireEvent(type: "partial", text: trimmed, rms: 0.5))
         // Barge-in: the instant the user starts talking, flush whatever the
@@ -516,50 +510,39 @@ final class VoiceService: @unchecked Sendable {
         }
     }
 
-    private func handleEndOfUtterance(_ text: String) {
-        switch dictationStateSnapshot() {
-        case .recording:
-            // Push-to-talk: a pause inside one dictation is not the end of the
-            // turn. Re-arm so recognition continues, but keep the accumulated
-            // transcript for the hotkey's final finish().
-            trackRearm(Task { [asr] in
-                try? await asr.rearm(keepTranscript: true)
-            })
-            return
-        case .stopping:
-            // finish() owns the transcript now; the hotkey emits one eou.
-            return
-        case .idle:
-            break
-        }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Auto-endpoint from listening mode (energy-based silence detection).
+    private func handleAutoEndpoint(_ text: String) {
+        let trimmed = Self.normalizeTranscript(text).trimmingCharacters(in: .whitespacesAndNewlines)
         stopSpeaking()
         if !trimmed.isEmpty {
             emit(WireEvent(type: "eou", text: trimmed))
         }
-        Task { [asr] in
-            try? await asr.rearm(keepTranscript: false)
+    }
+
+    static func normalizeTranscript(_ raw: String) -> String {
+        var s = raw
+        func repl(_ pattern: String, _ template: String) {
+            guard let re = try? NSRegularExpression(pattern: pattern) else { return }
+            let range = NSRange(s.startIndex..., in: s)
+            s = re.stringByReplacingMatches(in: s, range: range, withTemplate: template)
         }
-    }
-
-    private func trackRearm(_ task: Task<Void, Never>) {
-        rearmLock.lock()
-        pendingRearm = task
-        rearmLock.unlock()
-    }
-
-    private func awaitPendingRearm() async {
-        if let task = takePendingRearm() {
-            _ = await task.value
+        let tlds = "com|org|net|io|dev|ai|co|uk|edu|gov|app|me|tv|gg|xyz|info|us|ca|de|fr|jp|html?"
+        // "w w w dot" / "double u double u double u dot" -> www.
+        repl("(?i)\\b(?:double\\s+u\\s+double\\s+u\\s+double\\s+u|w\\s+w\\s+w|triple\\s+w)\\s+(?:dot|\\.)\\s*", "www.")
+        // "news dot com" -> "news.com"
+        repl("(?i)\\s*\\bdot\\s+(\(tlds))\\b", ".$1")
+        // Once the utterance contains a dotted domain, convert remaining "dot"
+        // separators and tighten whitespace around the dots.
+        if s.range(of: "(?i)\\b[a-z0-9][a-z0-9-]*\\.(?:\(tlds))\\b", options: .regularExpression) != nil {
+            repl("(?i)\\s*\\bdot\\b\\s*", ".")
+            repl("\\s*\\.\\s*", ".")
         }
-    }
-
-    private func takePendingRearm() -> Task<Void, Never>? {
-        rearmLock.lock()
-        defer { rearmLock.unlock() }
-        let task = pendingRearm
-        pendingRearm = nil
-        return task
+        // Common domains the acoustic model splits into words.
+        repl("(?i)\\bnews\\.?(?:y|why)\\s+combinator\\.com\\b", "news.ycombinator.com")
+        repl("(?i)\\bnews\\s+(?:y|why)\\s+combinator\\.com\\b", "news.ycombinator.com")
+        repl("(?i)\\bnew\\s+york\\s+times\\.com\\b", "newyorktimes.com")
+        repl("(?i)\\bnewyork\\s+times\\.com\\b", "newyorktimes.com")
+        return s
     }
 
     // MARK: dictation hotkey
@@ -650,8 +633,7 @@ final class VoiceService: @unchecked Sendable {
         Task { [weak self] in
             guard let self else { return }
             await self.drainASR()
-            await self.awaitPendingRearm()
-            await self.asr.reset()
+            try? await self.asr.reset()
             guard self.dictationActive() else { return }
             self.setCapture(true)
         }
@@ -677,20 +659,19 @@ final class VoiceService: @unchecked Sendable {
         Task { [weak self] in
             guard let self else { return }
             await self.drainASR()
-            await self.awaitPendingRearm()
             var transcript = ""
             do {
                 transcript = try await self.asr.finish()
             } catch {
                 vlog("dictation finalize failed: \(error)")
             }
-            await self.asr.reset()
+            try? await self.asr.reset()
             self.setDictationState(.idle)
 
             // Put the microphone back the way Trout left it before dictation.
             self.setCapture(restoreMic)
 
-            let text = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = Self.normalizeTranscript(transcript).trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty {
                 self.overlay?.hide()
                 self.emit(WireEvent(type: "dictate", state: "idle"))
@@ -716,7 +697,7 @@ final class VoiceService: @unchecked Sendable {
         Task { [weak self] in
             guard let self else { return }
             await self.drainASR()
-            await self.asr.reset()
+            try? await self.asr.reset()
             self.setDictationState(.idle)
         }
     }
@@ -835,10 +816,37 @@ final class VoiceService: @unchecked Sendable {
         )
         asrInput = continuation
         Task { [weak self] in
+            var heardSpeech = false
+            var silenceDuration = 0.0
             for await buffer in stream {
                 guard let self else { return }
-                _ = try? await self.asr.process(audioBuffer: buffer)
+                let dictState = self.dictationStateSnapshot()
+                if dictState != .idle {
+                    heardSpeech = false
+                    silenceDuration = 0
+                } else {
+                    let rms = Self.bufferRMS(buffer)
+                    let duration = Double(buffer.frameLength) / max(1, buffer.format.sampleRate)
+                    if rms >= 0.015 {
+                        heardSpeech = true
+                        silenceDuration = 0
+                    } else if heardSpeech {
+                        silenceDuration += duration
+                    }
+                }
+                try? await self.asr.appendAudio(buffer)
+                try? await self.asr.processBufferedAudio()
                 self.noteBufferProcessed()
+                if dictState == .idle, heardSpeech, silenceDuration >= 0.8,
+                   self.dictationStateSnapshot() == .idle {
+                    var finalText = ""
+                    if let done = try? await self.asr.finish() { finalText = done }
+                    try? try? await self.asr.reset()
+                    heardSpeech = false
+                    silenceDuration = 0
+                    let trimmed = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { self.handleAutoEndpoint(trimmed) }
+                }
             }
         }
 
@@ -993,6 +1001,22 @@ final class VoiceService: @unchecked Sendable {
         }
     }
 
+    private static func bufferRMS(_ buffer: AVAudioPCMBuffer) -> Float {
+        let frames = Int(buffer.frameLength)
+        guard frames > 0 else { return 0 }
+        var sum: Float = 0
+        if let data = buffer.floatChannelData {
+            let ch = data[0]
+            for i in 0..<frames { let v = ch[i]; sum += v * v }
+        } else if let data = buffer.int16ChannelData {
+            let ch = data[0]
+            for i in 0..<frames { let v = Float(ch[i]) / 32768.0; sum += v * v }
+        } else {
+            return 0
+        }
+        return sqrt(sum / Float(frames))
+    }
+
     private static func copy(_ source: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         guard let destination = AVAudioPCMBuffer(pcmFormat: source.format, frameCapacity: source.frameLength) else {
             return nil
@@ -1080,7 +1104,7 @@ final class VoiceService: @unchecked Sendable {
                 return
             } catch {
                 setStatus(tts: false)
-                emit(WireEvent(type: "ready", state: "input-only", message: "voice output unavailable", caps: ["bands", "dictate", "prewarm"]))
+                emit(WireEvent(type: "ready", state: "input-only", message: "voice output unavailable", caps: ["bands", "dictate", "prewarm", "unified"]))
                 emitStatus("listening", "speech failed: \(error)")
             }
         }

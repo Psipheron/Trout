@@ -3,7 +3,10 @@
 A small local audio sidecar for Trout's Conductor tab. It keeps all audio work
 out of the Go binary:
 
-- **Parakeet EOU 120m** streaming ASR with end-of-utterance detection
+- **Parakeet Unified 0.6B** streaming ASR (English, punctuation + capitalization,
+  1.12 s latency tier) with energy-based end-of-utterance detection in listening mode
+- Spoken-URL/domain normalization (`news dot y combinator dot com` →
+  `news.ycombinator.com`, `new york times dot com` → `newyorktimes.com`, `w w w dot` → `www.`)
 - **Kokoro ANE v3** speech synthesis (default, `am_puck` voice)
 - **PocketTTS** as an optional streaming backend (24 kHz mono, ~80 ms frames)
 - **Streaming playback** — each backend yields audio chunks as they decode; the

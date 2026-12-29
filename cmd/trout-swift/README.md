@@ -46,7 +46,7 @@ original binary.
   `run_skill`), file diffs, and approval-gated apply. Supports Claude,
   Gemini, Groq, and local OpenAI-compatible servers.
 - Conductor tab: voice + text conversation, local `trout-voice` sidecar over
-  Unix socket (Parakeet ASR / Kokoro or PocketTTS), live partial transcript,
+  Unix socket (Parakeet Unified 0.6B streaming ASR / Kokoro or PocketTTS), live partial transcript,
   barge-in, and conductor tools (list/read/create tasks, set status, stop task,
   send prompt, tail output, approve/reject changes, web search, and
   `fetch_page` to crawl any URL the user gives).

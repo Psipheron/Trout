@@ -789,6 +789,13 @@ final class AppModel: ObservableObject {
         case "ready":
             if let caps = event.capabilities {
                 supportsInAppDictate = caps.contains("dictate")
+                if !caps.contains("unified") && !attemptedHelperUpgrade {
+                    // Older helper build (Parakeet EOU 120M). Restart once so
+                    // the app launches the bundled Parakeet Unified sidecar.
+                    attemptedHelperUpgrade = true
+                    connectVoice(force: true)
+                    return
+                }
                 if !caps.contains("prewarm") && !attemptedHelperUpgrade {
                     // Older helper build: restart once so it uses the new
                     // `--hotkey off` launch options and prewarms all TTS buckets.
