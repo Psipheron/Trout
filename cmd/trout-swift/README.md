@@ -505,7 +505,8 @@ current edits.
 Pi CLI and OpenCode CLI support are available as fallbacks under
 **Settings → Coding agent**:
 
-- **Pi** (`coding_backend: "pi"`): auto-detects `pi` (or set `pi_binary`),
+- **Pi** (`coding_backend: "pi"`): install with
+  `npm install -g @earendil-works/pi-coding-agent`; auto-detects `pi` (or set `pi_binary`),
   optional `pi_model` (passed as `--model`) and `pi_args` (extra flags). Runs
   `pi --mode json --approve --session-id trout-<task> -- <prompt>` in the task
   worktree, with global `~/.pi/agent` and project `.pi/` extensions, skills,
@@ -567,6 +568,11 @@ coding task gets an isolated git worktree:
 - CLI helpers: `--apply-worktree <task-id>` and `--discard-worktree <task-id>`.
 
 ### Voice sidecar note
+
+Dictation uses Parakeet Unified 0.6B streaming ASR with configurable URL/domain
+normalization; **Settings → Voice conductor → Dictation key** has a Record
+button that captures any supported shortcut (`f8`, `ctrl+alt+space`,
+`cmd+shift+d`, or `off`).
 
 `trout-voice` is launched with `--hotkey off` and the app owns the global
 hold-to-talk shortcut. A warm helper from an older build is automatically

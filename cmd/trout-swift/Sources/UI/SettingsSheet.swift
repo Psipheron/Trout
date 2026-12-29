@@ -27,6 +27,8 @@ final class SettingsContentView: FlippedView {
     let voiceBackend = NSSegmentedControl(labels: ["Kokoro", "PocketTTS"], trackingMode: .selectOne, target: nil, action: nil)
     let voiceNameField = makeTextField(placeholder: "am_puck", font: Theme.font(12, mono: true))
     let hotkeyField = makeTextField(placeholder: "f8", font: Theme.font(12, mono: true))
+    let hotkeyRecordButton = ButtonView(title: "Record", icon: "keyboard", style: .ghost)
+    private var hotkeyMonitor: Any?
     let voiceBinaryField = makeTextField(placeholder: "auto-detect", font: Theme.font(11.5, mono: true))
     let voiceSocketField = makeTextField(placeholder: "~/.task-agent/voice.sock", font: Theme.font(11.5, mono: true))
     let codingBackendPopup = NSPopUpButton()
@@ -94,6 +96,7 @@ final class SettingsContentView: FlippedView {
         voiceEnabled.state = cfg.voiceEnabled ? .on : .off
         voiceNameField.stringValue = cfg.voiceName
         hotkeyField.stringValue = cfg.voiceHotkey
+        hotkeyRecordButton.onClick = { [weak self] in self?.toggleHotkeyRecording() }
         voiceBinaryField.stringValue = cfg.voiceBinary
         voiceSocketField.stringValue = cfg.voiceSocket
         codingBackendPopup.addItems(withTitles: ["Native (Swift)", "OpenCode CLI", "Pi CLI"])
@@ -216,6 +219,43 @@ final class SettingsContentView: FlippedView {
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        if let monitor = hotkeyMonitor { NSEvent.removeMonitor(monitor) }
+    }
+
+    private func toggleHotkeyRecording() {
+        if hotkeyMonitor != nil {
+            stopHotkeyRecording()
+            return
+        }
+        hotkeyRecordButton.setTitle("Press keys…")
+        hotkeyField.placeholderString = "Press shortcut (Esc cancels)"
+        hotkeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if event.keyCode == 53, mods.isEmpty {
+                self.stopHotkeyRecording()
+                return nil
+            }
+            if let spec = HotkeySpec.configString(for: event) {
+                self.hotkeyField.stringValue = spec
+                self.stopHotkeyRecording()
+                return nil
+            }
+            NSSound.beep()
+            return nil
+        }
+    }
+
+    private func stopHotkeyRecording() {
+        if let monitor = hotkeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            hotkeyMonitor = nil
+        }
+        hotkeyRecordButton.setTitle("Record")
+        hotkeyField.placeholderString = "f8"
+    }
 
     @objc private func providerChanged() {
         let provider = providerNames[max(0, providerPopup.indexOfSelectedItem)]
@@ -346,7 +386,10 @@ final class SettingsContentView: FlippedView {
             row("Enabled", voiceEnabled),
             row("TTS backend", voiceBackend),
             row("Voice name", well(voiceNameField, width: 180)),
-            row("Dictation key", well(hotkeyField, width: 160), extra: makeLabel("e.g. f8, ctrl+alt+space, cmd+shift+d, or off", font: Theme.font(11), color: Theme.textMuted)),
+            row("Dictation key", well(hotkeyField, width: 160), extra: makeHStack(spacing: 6, views: [
+                hotkeyRecordButton,
+                makeLabel("Click Record and press keys, or type e.g. f8 / ctrl+alt+space / off", font: Theme.font(11), color: Theme.textMuted),
+            ])),
             row("Helper binary", well(voiceBinaryField)),
             row("Socket path", well(voiceSocketField)),
         ])
@@ -355,6 +398,7 @@ final class SettingsContentView: FlippedView {
     // MARK: - Save
 
     private func save() {
+        stopHotkeyRecording()
         var new = cfg
         new.daemonMode = DaemonMode.allCases[max(0, min(DaemonMode.allCases.count - 1, daemonMode.selectedSegment))]
         new.nightlyTime = nightlyField.stringValue.trimmingCharacters(in: .whitespaces)

@@ -1,3 +1,4 @@
+import AppKit
 import Carbon.HIToolbox
 import Foundation
 
@@ -30,6 +31,46 @@ struct HotkeySpec: Equatable {
         if modifiers & UInt32(cmdKey) != 0 { label += "⌘" }
         label += key.display
         return HotkeySpec(keyCode: key.code, modifiers: modifiers, label: label)
+    }
+
+    private static let keyCodeNames: [UInt32: String] = {
+        var out: [UInt32: String] = [:]
+        let letters = ["a","s","d","f","h","g","z","x","c","v","b","q","w","e","r","y","t",
+                       "1","2","3","4","6","5","=","9","7","-","8","0","]","o","u","[","i","p",
+                       "l","j","'","k",";","\\",",","/","n","m",".","`"]
+        for name in letters {
+            if let e = key(named: name) { out[e.code] = name }
+        }
+        let specials: [(UInt32, String)] = [
+            (49, "space"), (36, "return"), (48, "tab"), (53, "esc"), (51, "delete"),
+            (122, "f1"), (120, "f2"), (99, "f3"), (118, "f4"), (96, "f5"), (97, "f6"),
+            (98, "f7"), (100, "f8"), (101, "f9"), (109, "f10"), (103, "f11"), (111, "f12"),
+            (105, "f13"), (107, "f14"), (113, "f15"), (106, "f16"), (64, "f17"), (79, "f18"),
+            (80, "f19"), (90, "f20"),
+        ]
+        for (code, name) in specials { out[code] = name }
+        return out
+    }()
+
+    /// Formats a keyDown event as a config string ("cmd+shift+d", "f8", ...).
+    /// Returns nil for combinations HotkeySpec.parse would reject.
+    static func configString(for event: NSEvent) -> String? {
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        var parts: [String] = []
+        if mods.contains(.control) { parts.append("ctrl") }
+        if mods.contains(.option) { parts.append("opt") }
+        if mods.contains(.shift) { parts.append("shift") }
+        if mods.contains(.command) { parts.append("cmd") }
+        let code = UInt32(event.keyCode)
+        var keyName: String?
+        if let known = keyCodeNames[code] {
+            keyName = known
+        } else if let chars = event.charactersIgnoringModifiers?.lowercased(), chars.count == 1 {
+            keyName = chars
+        }
+        guard let name = keyName else { return nil }
+        let spec = (parts + [name]).joined(separator: "+")
+        return HotkeySpec.parse(spec) != nil ? spec : nil
     }
 
     private static func key(named name: String) -> (code: UInt32, display: String)? {
