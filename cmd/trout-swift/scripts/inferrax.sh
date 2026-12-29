@@ -1,7 +1,7 @@
 #!/bin/bash
 # Manage Inferrax serving local models:
 #   qwen    -> Qwen3.5-9B-4bit               on 127.0.0.1:8082 (--cc 4, reserves 2 batch slots for Trout priority requests)
-#   laguna  -> Laguna-XS-2.1-4bit            on 127.0.0.1:8083 (--cc 1, native Inferrax hybrid-attn + 256-expert MoE)
+#   laguna  -> Laguna-XS-2.1-4bit            on 127.0.0.1:8083 (--cc 1, native Inferrax hybrid-attn + 256-expert MoE + DFlash draft)
 #   glimmer -> Muse-Glimmer-1.5-30B-MLX-4bit on 127.0.0.1:8081 (+ DFlash2 draft; optional heavy coding/escalation)
 # Usage: scripts/inferrax.sh [start|stop|status|logs] [qwen|laguna|glimmer|all]   (default: all = qwen + laguna)
 # Note: 'glimmer' and 'laguna' each load ~17-18 GiB of weights; don't start glimmer alongside qwen+laguna.
@@ -11,6 +11,7 @@ INFERRAX="${INFERRAX_BIN:-$HOME/.local/bin/inferrax}"
 QWEN_MODEL="${QWEN_MODEL:-$HOME/.omlx/models/Qwen3.5-9B-4bit}"
 GLIMMER_MODEL="${GLIMMER_MODEL:-$HOME/.omlx/models/Muse-Glimmer-1.5-30B-MLX-4bit}"
 LAGUNA_MODEL="${LAGUNA_MODEL:-$HOME/.omlx/models/Laguna-XS-2.1-4bit}"
+LAGUNA_DRAFT="${LAGUNA_DRAFT:-$HOME/.omlx/models/Laguna-XS-2.1-DFlash}"
 GLIMMER_DRAFT="${GLIMMER_DRAFT:-$HOME/.omlx/models/Muse-Glimmer-1.5-30B-assistant-MLX-4bit}"
 QWEN_PORT="${QWEN_PORT:-8082}"
 GLIMMER_PORT="${GLIMMER_PORT:-8081}"
@@ -123,8 +124,10 @@ do_qwen() {
 do_laguna() {
   case "$action" in
     start)
-      echo "note: laguna loads ~17.5 GiB of native Inferrax expert buffers."
-      start_one laguna "$LAGUNA_PORT" "$LAGUNA_MAX_MODEL_LEN" "$LAGUNA_CC" "$LAGUNA_PREFIX_CACHE_ENTRIES" "$LAGUNA_KV_CACHE" "$LAGUNA_EFFORT" --model "$LAGUNA_MODEL" --model-name "Laguna-XS-2.1-4bit"
+      echo "note: laguna loads ~17.5 GiB of native Inferrax expert buffers (~19.5 GiB with DFlash draft)."
+      local args=(--model "$LAGUNA_MODEL" --model-name "Laguna-XS-2.1-4bit")
+      [ -d "$LAGUNA_DRAFT" ] && args+=(--draft "$LAGUNA_DRAFT")
+      start_one laguna "$LAGUNA_PORT" "$LAGUNA_MAX_MODEL_LEN" "$LAGUNA_CC" "$LAGUNA_PREFIX_CACHE_ENTRIES" "$LAGUNA_KV_CACHE" "$LAGUNA_EFFORT" "${args[@]}"
       ;;
     stop) stop_one laguna "$LAGUNA_PORT" ;;
     status) status_one laguna "$LAGUNA_PORT" ;;

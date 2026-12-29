@@ -1,7 +1,435 @@
+diff --git a/native/dflash2.inc b/native/dflash2.inc
+index 8752950..ac8e714 100644
+--- a/native/dflash2.inc
++++ b/native/dflash2.inc
+@@ -18,6 +18,7 @@ typedef struct {
+     uint32_t selector_rank;
+     uint32_t selector_top_k;
+     uint32_t causal;
++    uint32_t laguna;
+     uint32_t weight_bits;
+     uint32_t weight_format;
+     uint32_t valid_vocab;
+@@ -41,6 +42,7 @@ typedef struct {
+     size_t gate_proj;
+     size_t up_proj;
+     size_t down_proj;
++    size_t g_proj;
+     float ts_attn_kproj;
+     float ts_mlp_kproj;
+     float ts_q_proj;
+@@ -50,6 +52,7 @@ typedef struct {
+     float ts_gate_proj;
+     float ts_up_proj;
+     float ts_down_proj;
++    float ts_g_proj;
+ } DFlash2LayerOffsets;
+ 
+ typedef struct {
+@@ -57,6 +60,7 @@ typedef struct {
+     size_t hidden_norm;
+     size_t final_norm;
+     size_t selector_proj;
++    size_t aux_norms;
+     float ts_fc;
+     float ts_selector_proj;
+     const DFlash2LayerOffsets *layers;
+@@ -75,6 +79,7 @@ typedef struct {
+     size_t off_hidden_norm;
+     size_t off_final_norm;
+     size_t off_selector_proj;
++    size_t off_aux_norms;
+     float ts_fc;
+     float ts_selector_proj;
+     // Scratch buffer layout offsets
+@@ -100,6 +105,8 @@ typedef struct {
+     size_t s_topk_tiles;
+     size_t s_topk_out;
+     size_t s_invalid;
++    size_t s_gate;
++    size_t s_ctx_norm;
+ }
+ @end
+ @implementation EmlxDFlash2
+@@ -232,6 +239,7 @@ void *emlx_dflash2_create(void *linear_handle, DFlash2Config cfg,
+         df->off_hidden_norm = layout.hidden_norm;
+         df->off_final_norm = layout.final_norm;
+         df->off_selector_proj = layout.selector_proj;
++        df->off_aux_norms = layout.aux_norms;
+         df->ts_fc = layout.ts_fc;
+         df->ts_selector_proj = layout.ts_selector_proj;
+ 
+@@ -299,7 +307,9 @@ void *emlx_dflash2_create(void *linear_handle, DFlash2Config cfg,
+             region(&cursor, maxM * cfg.selector_rank, sizeof(float), limit, &df->s_proj_out) &&
+             region(&cursor, maxM * DFlashTopKTiles * 16, sizeof(DFlashTopKEntry), limit, &df->s_topk_tiles) &&
+             region(&cursor, maxM * 16, sizeof(DFlashTopKEntry), limit, &df->s_topk_out) &&
+-            region(&cursor, 1, sizeof(uint32_t), limit, &df->s_invalid);
++            region(&cursor, 1, sizeof(uint32_t), limit, &df->s_invalid) &&
++            region(&cursor, maxM * cfg.nq, sizeof(float), limit, &df->s_gate) &&
++            region(&cursor, ctxMax * cfg.hidden, sizeof(float), limit, &df->s_ctx_norm);
+         if (!ok) {
+             report(error, capacity, @"DFlash2 scratch layout overflow");
+             return NULL;
+@@ -865,6 +875,45 @@ static void encode_dflash_norm(EmlxLinear *linear, id<MTLComputeCommandEncoder>
+             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+ }
+ 
++typedef struct {
++    uint32_t count, hidden, num_captures, out_f16;
++    float eps;
++} DFlashAuxNormShape;
++
++typedef struct {
++    uint32_t block_len, nq, hd, out_f16;
++} DFlashGateShape;
++
++static void encode_dflash_aux_norm(EmlxLinear *linear, id<MTLComputeCommandEncoder> enc,
++                                   id<MTLBuffer> x_buf, size_t x_off,
++                                   id<MTLBuffer> w_buf, size_t w_off,
++                                   id<MTLBuffer> y_buf, size_t y_off,
++                                   uint32_t hidden, uint32_t captures, uint32_t count,
++                                   uint32_t out_f16, float eps) {
++    DFlashAuxNormShape s = {count, hidden, captures, out_f16, eps};
++    [enc setComputePipelineState:linear->pipelines[DFlashAuxNorm]];
++    [enc setBuffer:x_buf offset:x_off atIndex:0];
++    [enc setBuffer:w_buf offset:w_off atIndex:1];
++    [enc setBuffer:y_buf offset:y_off atIndex:2];
++    [enc setBytes:&s length:sizeof(s) atIndex:3];
++    [enc dispatchThreadgroups:MTLSizeMake((size_t)captures * count, 1, 1)
++            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
++}
++
++static void encode_dflash_gate(EmlxLinear *linear, id<MTLComputeCommandEncoder> enc,
++                               id<MTLBuffer> out_buf, size_t out_off,
++                               id<MTLBuffer> gate_buf, size_t gate_off,
++                               uint32_t nq, uint32_t hd, uint32_t block_len,
++                               uint32_t out_f16) {
++    DFlashGateShape s = {block_len, nq, hd, out_f16};
++    [enc setComputePipelineState:linear->pipelines[DFlashGate]];
++    [enc setBuffer:out_buf offset:out_off atIndex:0];
++    [enc setBuffer:gate_buf offset:gate_off atIndex:1];
++    [enc setBytes:&s length:sizeof(s) atIndex:2];
++    [enc dispatchThreadgroups:MTLSizeMake((size_t)block_len * nq, 1, 1)
++            threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
++}
++
+ // Ingest S_new target captured feature rows into the per-request KV ring cache
+ // (without drafting). Batches all 8-row chunks into ONE single command buffer
+ // and ONE wait via staging when the context fits in staging (typical prompts).
+@@ -882,6 +931,9 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
+         size_t layer_kv_bytes = (size_t)2 * c.ring_cap * c.nk * c.hd * sizeof(_Float16);
+ 
+         uint32_t fc_f16 = (c.weight_bits == 4 || dflash_uses_quant_engine(c)) ? 1u : 0u;
++        uint32_t ctx_norm_f16 = dflash_uses_quant_engine(c) ? 1u : 0u;
++        if (c.laguna) fc_f16 = 0u;
++        uint32_t hidden_norm_f16 = c.laguna ? 0u : ctx_norm_f16;
+         size_t in_row_bytes = fc_f16 ? (concat_dim * sizeof(_Float16)) : row_bytes;
+         if (ensure_staging(linear, error, capacity) &&
+             linear->staging.length >= in_row_bytes * (size_t)DFlashChunk) {
+@@ -895,7 +947,7 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
+                 for (int ci = 0; ci < 3; ++ci) {
+                     uint32_t cc = MIN(cands[ci], ctx_count);
+                     size_t hb = quant_align256((size_t)cc * c.hidden * sizeof(float));
+-                    size_t nb = quant_align256((size_t)cc * c.hidden * sizeof(_Float16));
++                    size_t nb = quant_align256((size_t)cc * c.hidden * (c.laguna ? sizeof(float) : sizeof(_Float16)));
+                     size_t kvs = quant_align256((size_t)cc * c.nk * c.hd * sizeof(float));
+                     size_t kvt = (size_t)c.num_layers * 2u * kvs;
+                     if (quant_align256((size_t)cc * in_row_bytes) + hb + nb + kvt <= linear->staging.length) {
+@@ -966,13 +1018,18 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
+                     report(error, capacity, @"Could not encode DFlash2 context ingest");
+                     return false;
+                 }
++                if (c.laguna) {
++                    encode_dflash_aux_norm(linear, enc, linear->staging, 0,
++                                           df->weights, df->off_aux_norms,
++                                           linear->staging, 0, c.hidden, c.num_captures, w_cnt, 0u, c.eps);
++                    dflash_barrier(enc, linear->staging);
++                }
+                 id<MTLBuffer> mid_buf = use_big_chunk ? linear->staging : df->scratch;
+                 size_t h_off = use_big_chunk ? big_h_off : df->s_h_ctx;
+                 size_t n_off = use_big_chunk ? big_n_off : (dflash_uses_quant_engine(c) ? df->s_x_prep : df->s_h_ctx);
+                 size_t ck_base = use_big_chunk ? big_ck_off : df->s_ck;
+                 size_t cv_base = use_big_chunk ? big_cv_off : df->s_cv;
+                 size_t ctx_kv_stride = use_big_chunk ? big_kv_stride : ((size_t)DFlashStepCtxMax * c.nk * c.hd * sizeof(float));
+-                uint32_t ctx_norm_f16 = dflash_uses_quant_engine(c) ? 1u : 0u;
+                 for (uint32_t done = 0; done < w_cnt; done += step_chunk) {
+                     uint32_t chunk = MIN(w_cnt - done, step_chunk);
+                     if (done) dflash_barrier(enc, mid_buf);
+@@ -981,10 +1038,10 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
+                                           mid_buf, h_off, (uint32_t)concat_dim, c.hidden, chunk, !use_big_chunk);
+                     dflash_barrier(enc, mid_buf);
+                     encode_dflash_norm(linear, enc, mid_buf, h_off, df->weights, df->off_hidden_norm,
+-                                       mid_buf, n_off, c.hidden, chunk, ctx_norm_f16, c.eps);
++                                       mid_buf, n_off, c.hidden, chunk, hidden_norm_f16, c.eps);
+                     dflash_barrier(enc, mid_buf);
+                     bool fused_kv = false;
+-                    if (!use_big_chunk && c.num_layers * 2 <= 12) {
++                    if (!c.laguna && !use_big_chunk && c.num_layers * 2 <= 12) {
+                         size_t w_offs[12], y_offs[12];
+                         uint32_t rows_arr[12];
+                         float tscales[12];
+@@ -1003,7 +1060,7 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
+                                                        mid_buf, n_off, df->weights, mid_buf,
+                                                        c.hidden, chunk, w_offs, y_offs, rows_arr, tscales, c.num_layers * 2);
+                     }
+-                    if (!fused_kv) {
++                    if (!c.laguna && !fused_kv) {
+                         for (uint32_t l = 0; l < c.num_layers; ++l) {
+                             DFlash2LayerOffsets lo = df->layers[l];
+                             encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, mid_buf, n_off, df->weights, lo.k_proj, lo.ts_k_proj,
+@@ -1012,6 +1069,21 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
+                                                   mid_buf, cv_base + l * ctx_kv_stride, c.hidden, c.nk * c.hd, chunk, false);
+                         }
+                     }
++                    if (c.laguna) {
++                        id<MTLBuffer> norm_buf = use_big_chunk ? linear->staging : df->scratch;
++                        size_t norm_off = use_big_chunk ? big_h_off : df->s_ctx_norm;
++                        for (uint32_t l = 0; l < c.num_layers; ++l) {
++                            DFlash2LayerOffsets lo = df->layers[l];
++                            encode_dflash_norm(linear, enc, mid_buf, n_off, df->weights, lo.input_norm,
++                                               norm_buf, norm_off, c.hidden, chunk, ctx_norm_f16, c.eps);
++                            dflash_barrier(enc, norm_buf);
++                            encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, norm_buf, norm_off, df->weights, lo.k_proj, lo.ts_k_proj,
++                                                  mid_buf, ck_base + l * ctx_kv_stride, c.hidden, c.nk * c.hd, chunk, false);
++                            encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, norm_buf, norm_off, df->weights, lo.v_proj, lo.ts_v_proj,
++                                                  mid_buf, cv_base + l * ctx_kv_stride, c.hidden, c.nk * c.hd, chunk, false);
++                            dflash_barrier(enc, norm_buf);
++                        }
++                    }
+                     dflash_barrier(enc, mid_buf);
+                     for (uint32_t l = 0; l < c.num_layers; ++l) {
+                         DFlash2LayerOffsets lo = df->layers[l];
+@@ -1058,17 +1130,36 @@ bool emlx_dflash2_ingest(void *linear_handle, void *model_handle, void *state_ha
+                 report(error, capacity, @"Could not encode DFlash2 context ingest");
+                 return false;
+             }
+-            encode_dflash_gemm(linear, df, enc, df->scratch, df->s_ctx_in, df->weights, df->off_fc, df->ts_fc,
++            if (c.laguna) {
++                encode_dflash_aux_norm(linear, enc, df->scratch, df->s_ctx_in,
++                                       df->weights, df->off_aux_norms,
++                                       df->scratch, df->s_ctx_in, c.hidden, c.num_captures, chunk, 0u, c.eps);
++                dflash_barrier(enc, df->scratch);
++            }
++            encode_dflash_gemm_ex(linear, df, enc, c.laguna ? fc_f16 : 0u,
++                             df->scratch, df->s_ctx_in, df->weights, df->off_fc, df->ts_fc,
+                              df->scratch, df->s_h_ctx, (uint32_t)concat_dim, c.hidden, chunk, true);
+             dflash_barrier(enc, df->scratch);
++            size_t fb_ctx_off = c.laguna ? df->s_x_prep : df->s_h_ctx;
+             encode_dflash_norm(linear, enc, df->scratch, df->s_h_ctx, df->weights, df->off_hidden_norm,
+-                               df->scratch, df->s_h_ctx, c.hidden, chunk, 0u, c.eps);
++                               df->scratch, fb_ctx_off, c.hidden, chunk, hidden_norm_f16, c.eps);
+             dflash_barrier(enc, df->scratch);
+             for (uint32_t l = 0; l < c.num_layers; ++l) {
+                 DFlash2LayerOffsets lo = df->layers[l];
+-                encode_dflash_gemm(linear, df, enc, df->scratch, df->s_h_ctx, df->weights, lo.k_proj, lo.ts_k_proj,
++                id<MTLBuffer> kv_src_buf = df->scratch;
++                size_t kv_src_off = fb_ctx_off;
++                if (c.laguna) {
++                    encode_dflash_norm(linear, enc, df->scratch, fb_ctx_off, df->weights, lo.input_norm,
++                                       df->scratch, df->s_ctx_norm, c.hidden, chunk, ctx_norm_f16, c.eps);
++                    dflash_barrier(enc, df->scratch);
++                    kv_src_off = df->s_ctx_norm;
++                }
++                uint32_t kv_x_f16 = c.laguna ? ctx_norm_f16 : 0u;
++                encode_dflash_gemm_ex(linear, df, enc, kv_x_f16,
++                                 kv_src_buf, kv_src_off, df->weights, lo.k_proj, lo.ts_k_proj,
+                                  df->scratch, df->s_ck, c.hidden, c.nk * c.hd, chunk, false);
+-                encode_dflash_gemm(linear, df, enc, df->scratch, df->s_h_ctx, df->weights, lo.v_proj, lo.ts_v_proj,
++                encode_dflash_gemm_ex(linear, df, enc, kv_x_f16,
++                                 kv_src_buf, kv_src_off, df->weights, lo.v_proj, lo.ts_v_proj,
+                                  df->scratch, df->s_cv, c.hidden, c.nk * c.hd, chunk, false);
+                 dflash_barrier(enc, df->scratch);
+                 DFlashRopeShape rs = {chunk, c.nq, c.nk, c.hd, c.ring_cap, ctx_base + done, c.eps, c.theta};
+@@ -1155,6 +1246,7 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
+         uint8_t *sc = df->scratch.contents;
+         *(uint32_t *)(sc + df->s_invalid) = 0;
+         uint32_t fc_f16 = (c.weight_bits == 4 || dflash_uses_quant_engine(c)) ? 1u : 0u;
++        if (c.laguna) fc_f16 = 0u;
+         if (ctx_count) {
+             if (fc_f16) {
+                 dflash_f32_to_f16((_Float16 *)(sc + df->s_ctx_in), ctx_raw, (size_t)ctx_count * concat_dim);
+@@ -1195,13 +1287,20 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
+             return false;
+         }
+         uint32_t ctx_norm_f16 = dflash_uses_quant_engine(c) ? 1u : 0u;
+-        size_t ctx_norm_off = ctx_norm_f16 ? df->s_x_prep : df->s_h_ctx;
++        uint32_t hidden_norm_f16 = c.laguna ? 0u : ctx_norm_f16;
++        size_t ctx_norm_off = (c.laguna || ctx_norm_f16) ? df->s_x_prep : df->s_h_ctx;
+         if (ctx_count) {
++            if (c.laguna) {
++                encode_dflash_aux_norm(linear, enc, df->scratch, df->s_ctx_in,
++                                       df->weights, df->off_aux_norms,
++                                       df->scratch, df->s_ctx_in, c.hidden, c.num_captures, ctx_count, 0u, c.eps);
++                dflash_barrier(enc, df->scratch);
++            }
+             encode_dflash_gemm_ex(linear, df, enc, fc_f16, df->scratch, df->s_ctx_in, df->weights, df->off_fc, df->ts_fc,
+                                   df->scratch, df->s_h_ctx, (uint32_t)concat_dim, c.hidden, ctx_count, ctx_count <= DFlashChunk);
+             dflash_barrier(enc, df->scratch);
+             encode_dflash_norm(linear, enc, df->scratch, df->s_h_ctx, df->weights, df->off_hidden_norm,
+-                               df->scratch, ctx_norm_off, c.hidden, ctx_count, ctx_norm_f16, c.eps);
++                               df->scratch, ctx_norm_off, c.hidden, ctx_count, hidden_norm_f16, c.eps);
+             dflash_barrier(enc, df->scratch);
+         }
+         if (dfp.csb) df_prof_stage(&dfp, cb, &enc, 1);
+@@ -1216,7 +1315,7 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
+                 (c.weight_format == QuantFmtMxFp8 || c.weight_format == QuantFmtNvFp8) &&
+                 ctx_count >= 2u && (c.nk * c.hd) >= 512u;
+             bool fused_kv = false;
+-            if (!is_fp8_nax && c.num_layers * 2 <= 12) {
++            if (!c.laguna && !is_fp8_nax && c.num_layers * 2 <= 12) {
+                 size_t w_offs[12], y_offs[12];
+                 uint32_t rows_arr[12];
+                 float tscales[12];
+@@ -1235,7 +1334,7 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
+                                                df->scratch, ctx_norm_off, df->weights, df->scratch,
+                                                c.hidden, ctx_count, w_offs, y_offs, rows_arr, tscales, c.num_layers * 2);
+             }
+-            if (!fused_kv) {
++            if (!c.laguna && !fused_kv) {
+                 for (uint32_t l = 0; l < c.num_layers; ++l) {
+                     DFlash2LayerOffsets lo = df->layers[l];
+                     encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, df->scratch, ctx_norm_off, df->weights, lo.k_proj, lo.ts_k_proj,
+@@ -1244,6 +1343,19 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
+                                           df->scratch, df->s_cv + l * ctx_kv_stride, c.hidden, c.nk * c.hd, ctx_count, false);
+                 }
+             }
++            if (c.laguna) {
++                for (uint32_t l = 0; l < c.num_layers; ++l) {
++                    DFlash2LayerOffsets lo = df->layers[l];
++                    encode_dflash_norm(linear, enc, df->scratch, ctx_norm_off, df->weights, lo.input_norm,
++                                       df->scratch, df->s_ctx_norm, c.hidden, ctx_count, ctx_norm_f16, c.eps);
++                    dflash_barrier(enc, df->scratch);
++                    encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, df->scratch, df->s_ctx_norm, df->weights, lo.k_proj, lo.ts_k_proj,
++                                          df->scratch, df->s_ck + l * ctx_kv_stride, c.hidden, c.nk * c.hd, ctx_count, false);
++                    encode_dflash_gemm_ex(linear, df, enc, ctx_norm_f16, df->scratch, df->s_ctx_norm, df->weights, lo.v_proj, lo.ts_v_proj,
++                                          df->scratch, df->s_cv + l * ctx_kv_stride, c.hidden, c.nk * c.hd, ctx_count, false);
++                    dflash_barrier(enc, df->scratch);
++                }
++            }
+         }
+         encode_dflash_norm(linear, enc, df->scratch, df->s_h, df->weights, df->layers[0].input_norm,
+                            df->scratch, df->s_x, c.hidden, block_len, 0u, c.eps);
+@@ -1289,6 +1401,11 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
+             }
+             if (dfp.csb) df_prof_stage(&dfp, cb, &enc, 4);
+             else dflash_barrier(enc, df->scratch);
++            if (c.laguna) {
++                encode_dflash_gemm_ex(linear, df, enc, quant_f16, df->scratch, df->s_x_prep,
++                                      df->weights, lo.g_proj, lo.ts_g_proj,
++                                      df->scratch, df->s_gate, c.hidden, c.nq, block_len, true);
++            }
+ 
+             // Q/K/V projections on block: when using quant engine at M >= 4, run K+V (SIMT multi)
+             // concurrently with Q (hardware NAX Split-K) so K+V hides behind Q (~35% faster!).
+@@ -1395,6 +1512,11 @@ bool emlx_dflash2_step(void *linear_handle, void *model_handle, void *state_hand
+             }
+             if (dfp.csb) df_prof_stage(&dfp, cb, &enc, 6);
+             else dflash_barrier(enc, df->scratch);
++            if (c.laguna) {
++                encode_dflash_gate(linear, enc, df->scratch, df->s_attn_out,
++                                   df->scratch, df->s_gate, c.nq, c.hd, block_len, attn_out_f16);
++                dflash_barrier(enc, df->scratch);
++            }
+ 
+             // o_proj -> fused (attention_conv.finish + residual add + post_attention_layernorm)
+             encode_dflash_gemm_ex(linear, df, enc, attn_out_f16, df->scratch, df->s_attn_out, df->weights, lo.o_proj, lo.ts_o_proj,
+diff --git a/native/dflash2.metal b/native/dflash2.metal
+index 5ae3f72..cc40132 100644
+--- a/native/dflash2.metal
++++ b/native/dflash2.metal
+@@ -1254,6 +1254,79 @@ kernel void dflash_rms_norm(device const float *x [[buffer(0)]],
+     }
+ }
+ 
++struct DFlashAuxNormShape {
++    uint count, hidden, num_captures, out_f16;
++    float eps;
++};
++
++kernel void dflash_aux_norm(device const float *x [[buffer(0)]],
++                            device const ushort *gammas [[buffer(1)]],
++                            device uchar *y_raw [[buffer(2)]],
++                            constant DFlashAuxNormShape &s [[buffer(3)]],
++                            uint gid [[threadgroup_position_in_grid]],
++                            uint tid [[thread_index_in_threadgroup]],
++                            uint size [[threads_per_threadgroup]],
++                            uint lane [[thread_index_in_simdgroup]],
++                            uint sg [[simdgroup_index_in_threadgroup]]) {
++    uint row = gid / s.num_captures;
++    uint cap = gid % s.num_captures;
++    if (row >= s.count || cap >= s.num_captures) return;
++    ulong slice_off = (ulong(row) * s.num_captures + cap) * s.hidden;
++    device const float *xr = x + slice_off;
++    device const ushort *g = gammas + ulong(cap) * s.hidden;
++    threadgroup float partials[16];
++    uint nsg = size / 32u;
++    float ss = 0.0f;
++    for (uint i = tid; i < s.hidden; i += size) {
++        float v = xr[i];
++        ss += v * v;
++    }
++    ss = simd_sum(ss);
++    if (lane == 0u) partials[sg] = ss;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (sg == 0u) {
++        float total = simd_sum(lane < nsg ? partials[lane] : 0.0f);
++        if (lane == 0u) partials[0] = rsqrt(total / float(s.hidden) + s.eps);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float inv = partials[0];
++    if (s.out_f16) {
++        device half *yh = reinterpret_cast<device half *>(y_raw) + slice_off;
++        for (uint i = tid; i < s.hidden; i += size) {
++            yh[i] = half(clamp(xr[i] * inv * dflash_bf16(g[i]), -65504.0f, 65504.0f));
++        }
++    } else {
++        device float *yf = reinterpret_cast<device float *>(y_raw) + slice_off;
++        for (uint i = tid; i < s.hidden; i += size) {
++            yf[i] = xr[i] * inv * dflash_bf16(g[i]);
++        }
++    }
++}
++
++struct DFlashGateShape {
++    uint block_len, nq, hd, out_f16;
++};
++
++kernel void dflash_gate(device uchar *out_raw [[buffer(0)]],
++                        device const float *gate [[buffer(1)]],
++                        constant DFlashGateShape &s [[buffer(2)]],
++                        uint gid [[threadgroup_position_in_grid]],
++                        uint lane [[thread_index_in_simdgroup]]) {
++    uint b = gid / s.nq;
++    uint h = gid % s.nq;
++    if (b >= s.block_len || h >= s.nq) return;
++    float gv = gate[ulong(b) * s.nq + h];
++    float sp = (gv > 20.0f) ? gv : log(1.0f + exp(gv));
++    ulong base = (ulong(b) * s.nq + h) * s.hd;
++    if (s.out_f16) {
++        device half *o = reinterpret_cast<device half *>(out_raw) + base;
++        for (uint d = lane; d < s.hd; d += 32u) o[d] = half(float(o[d]) * sp);
++    } else {
++        device float *o = reinterpret_cast<device float *>(out_raw) + base;
++        for (uint d = lane; d < s.hd; d += 32u) o[d] *= sp;
++    }
++}
++
+ struct DFlashConvShape {
+     uint hidden, length, ks, group_size, set, add_residual, out_f16;
+ };
 diff --git a/native/linear.m b/native/linear.m
-index bb0d8aa..be218b5 100644
+index bb0d8aa..603ac51 100644
 --- a/native/linear.m
 +++ b/native/linear.m
+@@ -68,7 +68,7 @@ enum { Dense, Affine, SwiGlu, ExpertGrid, DeltaConv, DeltaPrepare, DeltaUpdate,
+        ResidentSelect, ResidentSelect256, ResidentSelectMatch256, ResidentExpert, ResidentCombine, ResidentDownCombine,
+        ResidentMatch, ResidentPairedGateUp, ResidentPairedGateUp4, ResidentPairedGateUpLo, ResidentPairedGateUpMid, ResidentPairedGateUpHi, ResidentPairedDown, ResidentPairedDownR4, ResidentPairedDownLo, ResidentPairedDownMid, ResidentPairedDownHi, ResidentSharedGateUp, ResidentSharedGateUpK2, ResidentSharedGateUpK4, ResidentSharedGateUpQ8, ResidentGateUpFlex, ResidentDownFlex, GreedyTiles, DeltaRepairKernel,
+        PleGateNorm, PleConvAdd,
+-       DFlashNorm, DFlashConv, DFlashConvResNorm, DFlashCtxKv, DFlashAttn, DFlashAttn128, DFlashAttn128Q4, DFlashAttn128BlkSplit, DFlashAttn128BlkReduce, DFlashTopkTiles, DFlashTopkMerge,
++       DFlashNorm, DFlashConv, DFlashConvResNorm, DFlashCtxKv, DFlashAttn, DFlashAttn128, DFlashAttn128Q4, DFlashAttn128BlkSplit, DFlashAttn128BlkReduce, DFlashTopkTiles, DFlashTopkMerge, DFlashAuxNorm, DFlashGate,
+        AffineLanesK8,
+        AffineMultiK8R1,
+        AffineByteK8,
 @@ -147,6 +147,7 @@ static void report(char *error, size_t capacity, NSString *message) {
  @interface EmlxPrivPool : NSObject {
  @public
@@ -18,6 +446,15 @@ index bb0d8aa..be218b5 100644
          NSString *source = [NSString stringWithUTF8String:shader_source];
          MTLCompileOptions *options = [MTLCompileOptions new];
          if (!linear->queue || !source || !options) {
+@@ -374,7 +376,7 @@ void *emlx_linear_create(const char *shader_source, char *error, size_t capacity
+                              @"resident_match", @"resident_paired_gate_up", @"resident_paired_gate_up_4", @"resident_paired_gate_up_lo", @"resident_paired_gate_up_mid", @"resident_paired_gate_up_hi", @"resident_paired_down", @"resident_paired_down_r4", @"resident_paired_down_lo", @"resident_paired_down_mid", @"resident_paired_down_hi", @"resident_shared_gate_up", @"resident_shared_gate_up_k2", @"resident_shared_gate_up_k4", @"resident_shared_gate_up_q8", @"resident_gate_up_flex", @"resident_down_flex", @"greedy_tiles", @"delta_repair",
+                              @"ple_gate_norm", @"ple_conv_add",
+                              @"dflash_rms_norm", @"dflash_conv", @"dflash_conv_res_norm", @"dflash_ctx_kv_write",
+-                             @"dflash_attn", @"dflash_attn_128", @"dflash_attn_128_q4", @"dflash_attn_128_blk_split", @"dflash_attn_128_blk_reduce", @"dflash_topk_tiles", @"dflash_topk_merge",
++                             @"dflash_attn", @"dflash_attn_128", @"dflash_attn_128_q4", @"dflash_attn_128_blk_split", @"dflash_attn_128_blk_reduce", @"dflash_topk_tiles", @"dflash_topk_merge", @"dflash_aux_norm", @"dflash_gate",
+                              @"affine_lanes_k8", @"affine_multi_k8_r1", @"affine_byte_k8",
+                              @"qsa_prepare_qk", @"qsa_pool_blocks", @"qsa_score_blocks", @"qsa_topk_blocks", @"qsa_union_verify_blocks", @"gqa_qsa_sparse_attn", @"gqa_qsa_sparse_kv", @"gqa_qsa_sparse_split", @"gqa_qsa_sparse_split_multi", @"gqa_qsa_sparse_split_sram",
+                              @"gqa_prepare_mrope", @"qsa_prepare_qk_mrope", @"qsa_pool_blocks_mrope",
 @@ -1832,6 +1834,7 @@ static id<MTLBuffer> pool_take(EmlxLinear *linear, size_t bytes) {
                  if (b.length == bytes) {
                      recycled = b;
@@ -1027,7 +1464,7 @@ index dfb9319..2384ac3 100644
                                           cfg->eps, cfg->rope_theta, cfg->norm_offset, cfg->rope_delta};
                      [encoder setComputePipelineState:linear->pipelines[GqaFlash]];
 diff --git a/src/checkpoint.rs b/src/checkpoint.rs
-index 062fac3..fc381fe 100644
+index 062fac3..5da5795 100644
 --- a/src/checkpoint.rs
 +++ b/src/checkpoint.rs
 @@ -270,9 +270,10 @@ impl Checkpoint {
@@ -1079,8 +1516,19 @@ index 062fac3..fc381fe 100644
      pub(crate) fn entry_id(&self, name: &str) -> Option<usize> {
          self.entry_index.get(name).copied()
      }
+@@ -3929,6 +3950,10 @@ impl Checkpoint {
+             bs.saturating_sub(1).clamp(1, 4)
+         } else if self.has_mistral5_mtp() || self.has_qwen4_mtp() {
+             3
++        } else if self.text().get("model_type").and_then(Value::as_str) == Some("laguna") {
++            // Native Laguna linear verification: default to prompt/suffix lookup
++            // speculation when no trained DFlash draft model is attached.
++            8
+         } else {
+             0
+         }
 diff --git a/src/decoder.rs b/src/decoder.rs
-index bccea13..e907b10 100644
+index bccea13..1440747 100644
 --- a/src/decoder.rs
 +++ b/src/decoder.rs
 @@ -2,6 +2,7 @@ use crate::{
@@ -1205,7 +1653,39 @@ index bccea13..e907b10 100644
          let (end, hidden) = self.forward_chunk(tokens)?;
          let logits = self.checkpoint.linear(self.head(), &hidden)?;
          self.finish_projection(end, logits)
-@@ -900,6 +929,7 @@ impl Decoder<'_> {
+@@ -607,6 +636,7 @@ impl Decoder<'_> {
+             State::MuseGlimmer(s) => s.can_verify(),
+             State::Qwen4(s) => s.can_verify(),
+             State::Mistral5(s) => s.can_verify(),
++            State::Laguna(s) => s.can_verify(),
+             _ => false,
+         }
+     }
+@@ -733,6 +763,23 @@ impl Decoder<'_> {
+                 Ok((ids, submitted, replayed, captured))
+             }).collect();
+         }
++        if matches!(first.state, State::Laguna(_)) {
++            return rows.iter_mut().map(|(decoder, tokens)| {
++                if !std::ptr::eq(decoder.checkpoint, c) {
++                    return Err("mixed verification checkpoints".into());
++                }
++                let end = decoder.begin_chunk(tokens)?;
++                let start = end - tokens.len();
++                let submitted = tokens.len() - 1;
++                let State::Laguna(s) = &mut decoder.state else {
++                    return Err("mixed verification model types".into());
++                };
++                let (ids, replayed, captured) =
++                    s.verify_greedy_capturing(c, tokens, start, capture_layers)?;
++                decoder.finish_advance(start + ids.len());
++                Ok((ids, submitted, replayed, captured))
++            }).collect();
++        }
+         if matches!(first.state, State::Mistral5(_)) {
+             if rows.len() == 1
+                 || !rows.iter().all(|(d, _)| std::ptr::eq(d.checkpoint, c) && matches!(d.state, State::Mistral5(_)))
+@@ -900,6 +947,7 @@ impl Decoder<'_> {
              State::Qwen35(s) => s.head.as_str(),
              State::Qwen4(s) => s.head,
              State::Mistral5(_) => "language_model.lm_head",
@@ -1213,7 +1693,7 @@ index bccea13..e907b10 100644
          }
      }
  
-@@ -938,6 +968,14 @@ impl Decoder<'_> {
+@@ -938,6 +986,14 @@ impl Decoder<'_> {
              self.finish_advance(end);
              return Ok(());
          }
@@ -1228,7 +1708,7 @@ index bccea13..e907b10 100644
          let (end, _) = self.forward_chunk(tokens)?;
          self.finish_advance(end);
          Ok(())
-@@ -953,7 +991,7 @@ impl Decoder<'_> {
+@@ -953,7 +1009,7 @@ impl Decoder<'_> {
          }
          let end = pos.checked_add(tokens.len()).ok_or("context length overflow")?;
          match &self.state {
@@ -1237,28 +1717,64 @@ index bccea13..e907b10 100644
              State::Qwen4(s) => s.check_position(end - 1)?,
              State::Mistral5(s) => s.check_position(end - 1)?,
          }
-@@ -1018,6 +1056,16 @@ impl Decoder<'_> {
+@@ -1018,6 +1074,20 @@ impl Decoder<'_> {
              )?;
              return Ok((end, Vec::new(), captured, pre_tok));
          }
 +        if matches!(self.state, State::Laguna(_)) {
-+            if capture_layers.is_some() {
-+                return Err("target capture is not supported for Laguna".into());
-+            }
 +            let end = self.begin_chunk(tokens)?;
 +            let start = end - tokens.len();
 +            let State::Laguna(s) = &mut self.state else { unreachable!() };
-+            let (_, pre_tok) = s.forward_tokens(self.checkpoint, tokens, start, false, emit_greedy)?;
-+            return Ok((end, Vec::new(), Vec::new(), pre_tok));
++            let (_, winners, captured) = s.forward_tokens_capturing(
++                self.checkpoint,
++                tokens,
++                start,
++                false,
++                emit_greedy,
++                capture_layers,
++            )?;
++            return Ok((end, Vec::new(), captured, winners.first().copied()));
 +        }
          if capture_layers.is_some() {
              return Err("DFlash2 target capture requires Qwen4, Inkling2, or MuseGlimmer".into());
          }
 diff --git a/src/dflash2.rs b/src/dflash2.rs
-index d509c58..2034945 100644
+index d509c58..efbdebf 100644
 --- a/src/dflash2.rs
 +++ b/src/dflash2.rs
-@@ -429,6 +429,13 @@ enum CodebookStorage {
+@@ -41,6 +41,7 @@ struct NativeConfig {
+     selector_rank: u32,
+     selector_top_k: u32,
+     causal: u32,
++    laguna: u32,
+     weight_bits: u32,
+     weight_format: u32,
+     valid_vocab: u32,
+@@ -66,6 +67,7 @@ struct NativeLayerOffsets {
+     gate_proj: usize,
+     up_proj: usize,
+     down_proj: usize,
++    g_proj: usize,
+     ts_attn_kproj: f32,
+     ts_mlp_kproj: f32,
+     ts_q_proj: f32,
+@@ -75,6 +77,7 @@ struct NativeLayerOffsets {
+     ts_gate_proj: f32,
+     ts_up_proj: f32,
+     ts_down_proj: f32,
++    ts_g_proj: f32,
+ }
+ 
+ #[repr(C)]
+@@ -83,6 +86,7 @@ struct NativeWeightsLayout {
+     hidden_norm: usize,
+     final_norm: usize,
+     selector_proj: usize,
++    aux_norms: usize,
+     ts_fc: f32,
+     ts_selector_proj: f32,
+     layers: *const NativeLayerOffsets,
+@@ -429,6 +433,13 @@ enum CodebookStorage {
      },
  }
  
@@ -1272,12 +1788,450 @@ index d509c58..2034945 100644
  /// Shared, immutable DFlash2 / DFlash1 draft model bound to a target checkpoint's GPU context.
  pub struct DFlash2 {
      handle: NonNull<c_void>,
+@@ -988,6 +999,11 @@ impl DFlash2 {
+         let draft_ckpt = unsafe { Checkpoint::open(draft_dir) }?;
+         let cfg = &draft_ckpt.config;
+         let is_v1_assistant = cfg.get("model_type").and_then(Value::as_str) == Some("muse_glimmer_assistant");
++        let is_laguna = cfg.get("model_type").and_then(Value::as_str) == Some("laguna")
++            || cfg
++                .get("architectures")
++                .and_then(Value::as_array)
++                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some("DFlashLagunaForCausalLM")));
+         let dflash = cfg.get("dflash_config").filter(|v| v.is_object());
+         if dflash.is_none() && !is_v1_assistant {
+             return Err("DFlash2 config.json missing dflash_config".into());
+@@ -1066,7 +1082,15 @@ impl DFlash2 {
+             .and_then(|n| u32::try_from(n).ok())
+             .filter(|&id| (id as usize) < vocab_size)
+             .ok_or("invalid DFlash2 mask_token_id")?;
+-        let causal = cfg.get("is_causal").and_then(Value::as_bool).unwrap_or(false);
++        let causal = if is_laguna {
++            let causal = dcfg.get("causal").and_then(Value::as_bool).unwrap_or(false);
++            if !causal {
++                return Err("Laguna DFlash requires dflash_config.causal=true".into());
++            }
++            true
++        } else {
++            cfg.get("is_causal").and_then(Value::as_bool).unwrap_or(false)
++        };
+         let eps = cfg
+             .get("rms_norm_eps")
+             .and_then(Value::as_f64)
+@@ -1130,6 +1154,44 @@ impl DFlash2 {
+         if target_layer_ids.iter().any(|&id| id > max_valid_tap) {
+             return Err("DFlash2 target_layer_ids exceed target num_hidden_layers".into());
+         }
++        if is_laguna {
++            if target_model_type != "laguna" {
++                return Err(format!("Laguna DFlash requires a Laguna target, got {target_model_type}"));
++            }
++            if target_layer_ids.len() != num_layers as usize {
++                return Err(format!(
++                    "Laguna DFlash target_layer_ids count {} must equal draft num_hidden_layers {num_layers}",
++                    target_layer_ids.len()
++                ));
++            }
++            if !target_layer_ids.windows(2).all(|w| w[0] < w[1]) {
++                return Err("Laguna DFlash target_layer_ids must be strictly increasing".into());
++            }
++            if let Some(n) = dcfg.get("num_target_layers").and_then(Value::as_u64) {
++                if n as usize != target_visits {
++                    return Err(format!(
++                        "Laguna DFlash num_target_layers {n} != target layers {target_visits}"
++                    ));
++                }
++            }
++            if cfg.get("gating").and_then(Value::as_str) != Some("per-head") {
++                return Err("Laguna DFlash requires gating=per-head".into());
++            }
++            if let Some(draft_vocab) = cfg.get("draft_vocab_size").and_then(Value::as_u64) {
++                if draft_vocab as usize != vocab_size || vocab_size != target_vocab {
++                    return Err(format!(
++                        "Laguna DFlash draft_vocab_size {draft_vocab} / vocab {vocab_size} must match target vocab {target_vocab}"
++                    ));
++                }
++            }
++            if let Some(types) = cfg.get("layer_types").and_then(Value::as_array) {
++                if types.len() != num_layers as usize
++                    || types.iter().any(|v| v.as_str() != Some("sliding_attention"))
++                {
++                    return Err("Laguna DFlash requires uniform sliding_attention layer_types".into());
++                }
++            }
++        }
+         if cfg.get("use_gemma_norm").and_then(Value::as_bool) == Some(true) {
+             return Err("DFlash2 use_gemma_norm=true is not supported".into());
+         }
+@@ -1356,7 +1418,7 @@ impl DFlash2 {
+ 
+         // Borrow zero-copy mmap slices on the main thread, then dequantize + quantize each matrix
+         // inside parallel workers (never holding 5+ GiB of simultaneous BF16 buffers in RAM!).
+-        let mut mat_jobs: Vec<(RawMatSource<'_>, usize, usize)> = Vec::with_capacity(2 + num_layers as usize * 9);
++        let mut mat_jobs: Vec<(RawMatSource<'_>, usize, usize)> = Vec::with_capacity(2 + num_layers as usize * 10);
+         mat_jobs.push((borrow_matrix_src(&["fc", "encoder.fc"], h, concat_dim)?, h, concat_dim));
+         if has_selector {
+             mat_jobs.push((
+@@ -1376,10 +1438,30 @@ impl DFlash2 {
+                 mat_jobs.push((RawMatSource::Zeros, dyn_dim, h));
+                 mat_jobs.push((RawMatSource::Zeros, dyn_dim, h));
+             }
+-            mat_jobs.push((borrow_matrix_src(&[&p("self_attn.q_proj")], q_dim, h)?, q_dim, h));
+-            mat_jobs.push((borrow_matrix_src(&[&p("self_attn.k_proj")], kv_dim, h)?, kv_dim, h));
+-            mat_jobs.push((borrow_matrix_src(&[&p("self_attn.v_proj")], kv_dim, h)?, kv_dim, h));
++            if is_laguna {
++                let qkv_name = p("self_attn.qkv_proj.weight");
++                let (dtype, shape, bytes) = draft_ckpt.raw_tensor(&qkv_name)?;
++                let total_rows = q_dim + 2 * kv_dim;
++                if dtype != Dtype::BF16 || shape != [total_rows, h].as_slice() {
++                    return Err(format!(
++                        "Laguna DFlash {qkv_name} must be BF16 [{total_rows}, {h}], got {dtype:?} {shape:?}"
++                    ));
++                }
++                let row_bytes = h * 2;
++                let q_bytes = q_dim * row_bytes;
++                let kv_bytes = kv_dim * row_bytes;
++                mat_jobs.push((RawMatSource::Bf16(&bytes[..q_bytes]), q_dim, h));
++                mat_jobs.push((RawMatSource::Bf16(&bytes[q_bytes..q_bytes + kv_bytes]), kv_dim, h));
++                mat_jobs.push((RawMatSource::Bf16(&bytes[q_bytes + kv_bytes..]), kv_dim, h));
++            } else {
++                mat_jobs.push((borrow_matrix_src(&[&p("self_attn.q_proj")], q_dim, h)?, q_dim, h));
++                mat_jobs.push((borrow_matrix_src(&[&p("self_attn.k_proj")], kv_dim, h)?, kv_dim, h));
++                mat_jobs.push((borrow_matrix_src(&[&p("self_attn.v_proj")], kv_dim, h)?, kv_dim, h));
++            }
+             mat_jobs.push((borrow_matrix_src(&[&p("self_attn.o_proj")], h, q_dim)?, h, q_dim));
++            if is_laguna {
++                mat_jobs.push((borrow_matrix_src(&[&p("self_attn.g_proj")], nq as usize, h)?, nq as usize, h));
++            }
+             mat_jobs.push((borrow_matrix_src(&[&p("mlp.gate_proj")], inter, h)?, inter, h));
+             mat_jobs.push((borrow_matrix_src(&[&p("mlp.up_proj")], inter, h)?, inter, h));
+             mat_jobs.push((borrow_matrix_src(&[&p("mlp.down_proj")], h, inter)?, h, inter));
+@@ -1475,6 +1557,18 @@ impl DFlash2 {
+         let off_final_norm = push_aligned(&mut blob, &fnorm_bytes);
+         let (sel_q, ts_selector_proj) = q_iter.next().unwrap();
+         let off_selector_proj = push_aligned(&mut blob, &sel_q);
++        let off_aux_norms = if is_laguna {
++            let n_captures = target_layer_ids.len();
++            let mut aux = Vec::with_capacity(n_captures * h * 2);
++            for i in 0..n_captures {
++                let name = format!("aux_hidden_norms.{i}.weight");
++                let gamma = load_bf16_tensor(&[&name], &[h])?;
++                aux.extend_from_slice(&gamma);
++            }
++            push_aligned(&mut blob, &aux)
++        } else {
++            0
++        };
+ 
+         let identity_base_bf16 = if !has_conv {
+             let one = f32_to_bf16_bits(1.0).to_le_bytes();
+@@ -1515,6 +1609,12 @@ impl DFlash2 {
+             let o_proj = push_aligned(&mut blob, &o_q);
+             let q_norm = push_aligned(&mut blob, &load_bf16_tensor(&[&p("self_attn.q_norm.weight")], &[hd as usize])?);
+             let k_norm = push_aligned(&mut blob, &load_bf16_tensor(&[&p("self_attn.k_norm.weight")], &[hd as usize])?);
++            let (g_proj, ts_g_proj) = if is_laguna {
++                let (g_q, ts) = q_iter.next().unwrap();
++                (push_aligned(&mut blob, &g_q), ts)
++            } else {
++                (0usize, 0.0f32)
++            };
+             let (g_q, ts_gate_proj) = q_iter.next().unwrap();
+             let gate_proj = push_aligned(&mut blob, &g_q);
+             let (u_q, ts_up_proj) = q_iter.next().unwrap();
+@@ -1523,9 +1623,9 @@ impl DFlash2 {
+             let down_proj = push_aligned(&mut blob, &d_q);
+             layers.push(NativeLayerOffsets {
+                 input_norm, post_norm, attn_base, attn_kproj, mlp_base, mlp_kproj,
+-                q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, gate_proj, up_proj, down_proj,
++                q_proj, k_proj, v_proj, o_proj, q_norm, k_norm, gate_proj, up_proj, down_proj, g_proj,
+                 ts_attn_kproj, ts_mlp_kproj, ts_q_proj, ts_k_proj, ts_v_proj, ts_o_proj,
+-                ts_gate_proj, ts_up_proj, ts_down_proj,
++                ts_gate_proj, ts_up_proj, ts_down_proj, ts_g_proj,
+             });
+         }
+ 
+@@ -1546,6 +1646,7 @@ impl DFlash2 {
+             selector_rank,
+             selector_top_k,
+             causal: u32::from(causal),
++            laguna: u32::from(is_laguna),
+             weight_bits,
+             weight_format: weight_format as u32,
+             valid_vocab: valid_vocab_size as u32,
+@@ -1557,6 +1658,7 @@ impl DFlash2 {
+             hidden_norm: off_hidden_norm,
+             final_norm: off_final_norm,
+             selector_proj: off_selector_proj,
++            aux_norms: off_aux_norms,
+             ts_fc,
+             ts_selector_proj,
+             layers: layers.as_ptr(),
+@@ -4109,4 +4211,260 @@ mod tests {
+         let low5 = [0.05f32, 0.05, 0.05, 0.05, 0.05];
+         assert_eq!(choose_optimal_depth(&low5, 1, 1.0, 1.0, &model), 1);
+     }
++
++    fn cpu_heads_norm_rope(x: &mut [f32], heads: usize, hd: usize, gamma: &[f32],
++                           eps: f32, pos: usize, theta: f32) {
++        for h in 0..heads {
++            let slice = &mut x[h * hd..(h + 1) * hd];
++            let inv = (slice.iter().map(|v| v * v).sum::<f32>() / hd as f32 + eps).sqrt().recip();
++            for (a, &g) in slice.iter_mut().zip(gamma) {
++                *a *= inv * g;
++            }
++            let half = hd / 2;
++            for i in 0..half {
++                let (sn, cs) = (pos as f32 * theta.powf(-(i as f32) / half as f32)).sin_cos();
++                let (a, b) = (slice[i], slice[i + half]);
++                slice[i] = a * cs - b * sn;
++                slice[i + half] = a * sn + b * cs;
++            }
++        }
++    }
++
++    fn cpu_softplus(x: f32) -> f32 {
++        if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
++    }
++
++    #[test]
++    fn metal_dflash2_laguna_matches_cpu_oracle() {
++        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
++        let root = std::env::temp_dir().join(format!("emlx-dflash2-laguna-{}-{id}", std::process::id()));
++        let target_dir = root.join("target");
++        let draft_dir = root.join("draft");
++        fs::create_dir_all(&target_dir).unwrap();
++        fs::create_dir_all(&draft_dir).unwrap();
++
++        let (d, inter, nq, nk, hd, vocab) = (64usize, 128usize, 4usize, 2usize, 16usize, 48usize);
++        let eps = 1e-6_f32;
++        let theta = 500_000.0_f32;
++        let mask_id = 47u32;
++        let window = 128usize;
++
++        let embed_w = vals(vocab * d, 1, 0.25);
++        let head_w = vals(vocab * d, 2, 0.2);
++        fs::write(
++            target_dir.join("config.json"),
++            json!({
++                "model_type": "laguna",
++                "hidden_size": d,
++                "vocab_size": vocab,
++                "num_hidden_layers": 6
++            }).to_string(),
++        ).unwrap();
++        write_safetensors(
++            &target_dir.join("model.safetensors"),
++            &[
++                ("language_model.model.embed_tokens.weight", &[vocab, d], embed_w.clone()),
++                ("language_model.lm_head.weight", &[vocab, d], head_w.clone()),
++            ],
++        );
++
++        let fc = vals(d * (2 * d), 3, 0.12);
++        let h_norm = pos_vals(d, 4);
++        let f_norm = pos_vals(d, 5);
++        let aux_norms = [pos_vals(d, 6), pos_vals(d, 7)];
++        struct LayerW {
++            in_norm: Vec<f32>,
++            post_norm: Vec<f32>,
++            qkv: Vec<f32>,
++            o_proj: Vec<f32>,
++            g_proj: Vec<f32>,
++            q_norm: Vec<f32>,
++            k_norm: Vec<f32>,
++            gate: Vec<f32>,
++            up: Vec<f32>,
++            down: Vec<f32>,
++        }
++        let q_dim = nq * hd;
++        let kv_dim = nk * hd;
++        let total_qkv = q_dim + 2 * kv_dim;
++        let mut lw = Vec::new();
++        let mut st_tensors: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
++            ("fc.weight".into(), vec![d, 2 * d], fc.clone()),
++            ("hidden_norm.weight".into(), vec![d], h_norm.clone()),
++            ("norm.weight".into(), vec![d], f_norm.clone()),
++            ("aux_hidden_norms.0.weight".into(), vec![d], aux_norms[0].clone()),
++            ("aux_hidden_norms.1.weight".into(), vec![d], aux_norms[1].clone()),
++        ];
++        for l in 0..2 {
++            let s = 20 + l * 30;
++            let w = LayerW {
++                in_norm: pos_vals(d, s),
++                post_norm: pos_vals(d, s + 1),
++                qkv: vals(total_qkv * d, s + 2, 0.10),
++                o_proj: vals(d * q_dim, s + 3, 0.10),
++                g_proj: vals(nq * d, s + 4, 0.15),
++                q_norm: pos_vals(hd, s + 5),
++                k_norm: pos_vals(hd, s + 6),
++                gate: vals(inter * d, s + 7, 0.10),
++                up: vals(inter * d, s + 8, 0.10),
++                down: vals(d * inter, s + 9, 0.10),
++            };
++            let p = |k: &str| format!("layers.{l}.{k}");
++            st_tensors.push((p("input_layernorm.weight"), vec![d], w.in_norm.clone()));
++            st_tensors.push((p("post_attention_layernorm.weight"), vec![d], w.post_norm.clone()));
++            st_tensors.push((p("self_attn.qkv_proj.weight"), vec![total_qkv, d], w.qkv.clone()));
++            st_tensors.push((p("self_attn.o_proj.weight"), vec![d, q_dim], w.o_proj.clone()));
++            st_tensors.push((p("self_attn.g_proj.weight"), vec![nq, d], w.g_proj.clone()));
++            st_tensors.push((p("self_attn.q_norm.weight"), vec![hd], w.q_norm.clone()));
++            st_tensors.push((p("self_attn.k_norm.weight"), vec![hd], w.k_norm.clone()));
++            st_tensors.push((p("mlp.gate_proj.weight"), vec![inter, d], w.gate.clone()));
++            st_tensors.push((p("mlp.up_proj.weight"), vec![inter, d], w.up.clone()));
++            st_tensors.push((p("mlp.down_proj.weight"), vec![d, inter], w.down.clone()));
++            lw.push(w);
++        }
++        fs::write(
++            draft_dir.join("config.json"),
++            json!({
++                "model_type": "laguna",
++                "architectures": ["DFlashLagunaForCausalLM"],
++                "hidden_size": d,
++                "intermediate_size": inter,
++                "num_hidden_layers": 2,
++                "num_attention_heads": nq,
++                "num_key_value_heads": nk,
++                "head_dim": hd,
++                "vocab_size": vocab,
++                "draft_vocab_size": vocab,
++                "rms_norm_eps": eps,
++                "rope_theta": theta,
++                "sliding_window": window,
++                "layer_types": ["sliding_attention", "sliding_attention"],
++                "gating": "per-head",
++                "dflash_config": {
++                    "block_size": 5,
++                    "target_layer_ids": [2, 4],
++                    "num_target_layers": 6,
++                    "mask_token_id": mask_id,
++                    "causal": true
++                }
++            }).to_string(),
++        ).unwrap();
++        let refs: Vec<(&str, &[usize], Vec<f32>)> = st_tensors
++            .iter()
++            .map(|(n, s, v)| (n.as_str(), s.as_slice(), v.clone()))
++            .collect();
++        write_safetensors(&draft_dir.join("model.safetensors"), &refs);
++
++        let mut target = unsafe { Checkpoint::open(&target_dir) }.unwrap();
++        target.set_shared_cache_bytes(16 << 20);
++        let draft = unsafe { DFlash2::open(&draft_dir, &target) }.unwrap();
++        let mut sess = draft.session().unwrap();
++
++        let mut all_ctx: Vec<Vec<f32>> = Vec::new();
++        for (step, (add_rows, anchor, drafts_req)) in [(70usize, 5u32, 4usize), (4, 11, 3)].into_iter().enumerate() {
++            let batch: Vec<Vec<f32>> = (0..add_rows)
++                .map(|j| vals(2 * d, 100 + step * 100 + j, 0.4))
++                .collect();
++            all_ctx.extend(batch.clone());
++            sess.push_context(&batch).unwrap();
++            let got = draft.propose(&mut sess, &target, "language_model.lm_head", anchor, drafts_req).unwrap();
++
++            // CPU reference for the Laguna DFlash draft block.
++            let mut aux_flat = Vec::with_capacity(all_ctx.len() * 2 * d);
++            for row in &all_ctx {
++                for cap in 0..2 {
++                    let slice = &row[cap * d..(cap + 1) * d];
++                    let inv = (slice.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps).sqrt().recip();
++                    aux_flat.extend(slice.iter().zip(&aux_norms[cap]).map(|(v, g)| v * inv * g));
++                }
++            }
++            let total_ctx = all_ctx.len();
++            let h_ctx = cpu_norm(&cpu_mm(&aux_flat, &fc, 2 * d), &h_norm, eps);
++            let blk = 1 + drafts_req;
++            let mut x = Vec::with_capacity(blk * d);
++            x.extend_from_slice(&embed_w[anchor as usize * d..(anchor as usize + 1) * d]);
++            for _ in 1..blk {
++                x.extend_from_slice(&embed_w[mask_id as usize * d..(mask_id as usize + 1) * d]);
++            }
++            for w in &lw {
++                let normed_ctx = cpu_norm(&h_ctx, &w.in_norm, eps);
++                let q_w = &w.qkv[..q_dim * d];
++                let k_w = &w.qkv[q_dim * d..(q_dim + kv_dim) * d];
++                let v_w = &w.qkv[(q_dim + kv_dim) * d..];
++                let mut ck = cpu_mm(&normed_ctx, k_w, d);
++                let cv = cpu_mm(&normed_ctx, v_w, d);
++                for t in 0..total_ctx {
++                    cpu_heads_norm_rope(&mut ck[t * kv_dim..(t + 1) * kv_dim], nk, hd, &w.k_norm, eps, t, theta);
++                }
++                let x_norm = cpu_norm(&x, &w.in_norm, eps);
++                let mut qb = cpu_mm(&x_norm, q_w, d);
++                let mut kp = cpu_mm(&x_norm, k_w, d);
++                let vp = cpu_mm(&x_norm, v_w, d);
++                for b in 0..blk {
++                    let pos = total_ctx + b;
++                    cpu_heads_norm_rope(&mut qb[b * q_dim..(b + 1) * q_dim], nq, hd, &w.q_norm, eps, pos, theta);
++                    cpu_heads_norm_rope(&mut kp[b * kv_dim..(b + 1) * kv_dim], nk, hd, &w.k_norm, eps, pos, theta);
++                }
++                let mut gate = cpu_mm(&x_norm, &w.g_proj, d);
++                for g in &mut gate { *g = cpu_softplus(*g); }
++                let mut attn = vec![0.0f32; blk * q_dim];
++                for b in 0..blk {
++                    let q_pos = total_ctx + b;
++                    let ctx_lo = ((q_pos + 1).saturating_sub(window)).min(total_ctx);
++                    for h in 0..nq {
++                        let kvh = h / (nq / nk);
++                        let qh = &qb[b * q_dim + h * hd..b * q_dim + (h + 1) * hd];
++                        let mut scores = Vec::new();
++                        for c in ctx_lo..total_ctx {
++                            let kh = &ck[c * kv_dim + kvh * hd..c * kv_dim + (kvh + 1) * hd];
++                            scores.push(qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() / (hd as f32).sqrt());
++                        }
++                        for j in 0..=b {
++                            let kh = &kp[j * kv_dim + kvh * hd..j * kv_dim + (kvh + 1) * hd];
++                            scores.push(qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() / (hd as f32).sqrt());
++                        }
++                        let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
++                        let exps: Vec<f32> = scores.iter().map(|&s| (s - m).exp()).collect();
++                        let sum: f32 = exps.iter().sum();
++                        let out = &mut attn[b * q_dim + h * hd..b * q_dim + (h + 1) * hd];
++                        for (idx, c) in (ctx_lo..total_ctx).enumerate() {
++                            let wt = exps[idx] / sum;
++                            let vh = &cv[c * kv_dim + kvh * hd..c * kv_dim + (kvh + 1) * hd];
++                            for (o, &v) in out.iter_mut().zip(vh) { *o += wt * v; }
++                        }
++                        for j in 0..=b {
++                            let wt = exps[(total_ctx - ctx_lo) + j] / sum;
++                            let vh = &vp[j * kv_dim + kvh * hd..j * kv_dim + (kvh + 1) * hd];
++                            for (o, &v) in out.iter_mut().zip(vh) { *o += wt * v; }
++                        }
++                        let g = gate[b * nq + h];
++                        for o in out.iter_mut() { *o *= g; }
++                    }
++                }
++                let o = cpu_mm(&attn, &w.o_proj, q_dim);
++                for i in 0..x.len() { x[i] += o[i]; }
++                let n = cpu_norm(&x, &w.post_norm, eps);
++                let mut g = cpu_mm(&n, &w.gate, d);
++                let u = cpu_mm(&n, &w.up, d);
++                for (gv, uv) in g.iter_mut().zip(u) { *gv = (*gv / (1.0 + (-*gv).exp())) * uv; }
++                let down = cpu_mm(&g, &w.down, inter);
++                for i in 0..x.len() { x[i] += down[i]; }
++            }
++            let h_final = cpu_norm(&x[d..], &f_norm, eps);
++            let logits = cpu_mm(&h_final, &head_w, d);
++            let mut expected = Vec::new();
++            for p in 0..drafts_req {
++                let row = &logits[p * vocab..(p + 1) * vocab];
++                let mut best = 0usize;
++                for i in 1..vocab {
++                    if row[i] > row[best] { best = i; }
++                }
++                expected.push(best as u32);
++            }
++            assert_eq!(got, expected, "Laguna step {step} mismatch");
++        }
++        drop((sess, draft, target));
++        fs::remove_dir_all(&root).unwrap();
++    }
++
+ }
 diff --git a/src/laguna.rs b/src/laguna.rs
 new file mode 100644
-index 0000000..d5eac48
+index 0000000..5f025b3
 --- /dev/null
 +++ b/src/laguna.rs
-@@ -0,0 +1,1226 @@
+@@ -0,0 +1,1416 @@
 +//! Laguna XS 2.1 (33B MoE, 3B active): hybrid sliding/global gated attention +
 +//! 256-expert top-8 sigmoid MoE, built on Inferrax's modular Metal OpsTape.
 +//!
@@ -1296,6 +2250,9 @@ index 0000000..d5eac48
 +use std::rc::Rc;
 +
 +const PREFILL_CHUNK: usize = 128;
++const MAX_VERIFY_ROWS: usize = 16;
++const MAX_CAPTURE_LAYERS: usize = 8;
++const DFLASH_CAPTURE_TAIL: usize = 2048;
 +// Scale routed MoE intermediate activations down before storing them in FP16
 +// (`mid`); the down projection is linear, so its slot output is scaled back up.
 +// Expert 161 in layer 38 produces SwiGLU activations > 6e5 on BOS token 0.
@@ -1585,6 +2542,7 @@ index 0000000..d5eac48
 +    logits: OpsBuffer,
 +    win_ids: OpsBuffer,
 +    win_vals: OpsBuffer,
++    taps: OpsBuffer,
 +}
 +
 +impl Scratch {
@@ -1636,8 +2594,9 @@ index 0000000..d5eac48
 +            part_o: OpsBuffer::new(gpu, 16 * max_nq * 64 * cfg.hd * 4, false)?,
 +            head_in: OpsBuffer::new(gpu, h * 4, false)?,
 +            logits,
-+            win_ids: OpsBuffer::new(gpu, ((cfg.vocab + 511) / 512) * 4, true)?,
-+            win_vals: OpsBuffer::new(gpu, ((cfg.vocab + 511) / 512) * 4, true)?,
++            win_ids: OpsBuffer::new(gpu, MAX_VERIFY_ROWS * ((cfg.vocab + 511) / 512) * 4, true)?,
++            win_vals: OpsBuffer::new(gpu, MAX_VERIFY_ROWS * ((cfg.vocab + 511) / 512) * 4, true)?,
++            taps: OpsBuffer::new(gpu, cap * MAX_CAPTURE_LAYERS * h * 4, true)?,
 +        })
 +    }
 +}
@@ -1713,6 +2672,13 @@ index 0000000..d5eac48
 +    }
 +    let base_addr = buf.gpu_address();
 +    Ok((buf, base_addr))
++}
++
++#[derive(Clone, Copy)]
++enum ChunkMode {
++    Advance,
++    EmitLast { need_logits: bool, emit_greedy: bool },
++    VerifyAll,
 +}
 +
 +struct LagunaExperts {
@@ -1942,6 +2908,20 @@ index 0000000..d5eac48
 +        need_logits: bool,
 +        emit_greedy: bool,
 +    ) -> Result<(Vec<f32>, Option<u32>), String> {
++        let (logits, winners, _) =
++            self.forward_tokens_capturing(c, tokens, start_pos, need_logits, emit_greedy, None)?;
++        Ok((logits, winners.first().copied()))
++    }
++
++    pub(crate) fn forward_tokens_capturing(
++        &mut self,
++        c: &Checkpoint,
++        tokens: &[u32],
++        start_pos: usize,
++        need_logits: bool,
++        emit_greedy: bool,
++        capture_layers: Option<&[usize]>,
++    ) -> Result<(Vec<f32>, Vec<u32>, Vec<Vec<f32>>), String> {
 +        if tokens.is_empty() {
 +            return Err("empty laguna token slice".into());
 +        }
@@ -1957,30 +2937,47 @@ index 0000000..d5eac48
 +        if let Some(tok) = tokens.iter().find(|&&t| t as usize >= self.cfg.vocab) {
 +            return Err(format!("token {tok} outside vocab {}", self.cfg.vocab));
 +        }
-+        // Grow global KV caches once for the entire prompt.
-+        for (li, layer) in self.layers.iter().enumerate() {
-+            if !layer.is_sliding {
-+                self.kv[li].ensure_cap(gpu, start_pos + total, start_pos)?;
-+            }
-+        }
++        self.ensure_kv_for(gpu, start_pos + total, start_pos)?;
++        let capture_layers = capture_layers.filter(|cl| !cl.is_empty());
++        let cap_start = if capture_layers.is_some() {
++            total.saturating_sub(DFLASH_CAPTURE_TAIL)
++        } else {
++            total
++        };
++        let mut all_captured = Vec::new();
 +        let mut last_logits = Vec::new();
-+        let mut last_tok = None;
++        let mut last_winners = Vec::new();
 +        let mut offset = 0usize;
 +        while offset < total {
 +            let count = (total - offset).min(PREFILL_CHUNK);
 +            let is_last = offset + count == total;
 +            let chunk = &tokens[offset..offset + count];
 +            let chunk_pos = start_pos + offset;
-+            let want_logits = is_last && need_logits;
-+            let want_greedy = is_last && emit_greedy;
-+            let (logits, tok) = self.run_chunk(c, gpu, chunk, chunk_pos, want_logits, want_greedy)?;
++            let mode = if is_last && need_logits {
++                ChunkMode::EmitLast { need_logits: true, emit_greedy }
++            } else if is_last && emit_greedy {
++                ChunkMode::EmitLast { need_logits: false, emit_greedy: true }
++            } else {
++                ChunkMode::Advance
++            };
++            let (cap_arg, cap_skip) = match capture_layers {
++                Some(cl) if offset + count > cap_start => {
++                    (Some(cl), cap_start.saturating_sub(offset))
++                }
++                _ => (None, count),
++            };
++            let (logits, winners, mut captured) =
++                self.run_chunk(c, gpu, chunk, chunk_pos, mode, cap_arg, cap_skip)?;
++            if !captured.is_empty() {
++                all_captured.append(&mut captured);
++            }
 +            if is_last {
 +                last_logits = logits;
-+                last_tok = tok;
++                last_winners = winners;
 +            }
 +            offset += count;
 +        }
-+        Ok((last_logits, last_tok))
++        Ok((last_logits, last_winners, all_captured))
 +    }
 +
 +    pub(crate) fn advance_tokens(
@@ -1993,21 +2990,92 @@ index 0000000..d5eac48
 +        Ok(())
 +    }
 +
++    pub(crate) fn can_verify(&self) -> bool { true }
++
++    /// Linear speculative verification (`1..=16` tokens) with zero rollback replay:
++    /// position-indexed KV slots beyond the accepted prefix are simply overwritten
++    /// by subsequent writes (sliding ring capacity > window + verify window).
++    pub(crate) fn verify_greedy_capturing(
++        &mut self,
++        c: &Checkpoint,
++        tokens: &[u32],
++        start_pos: usize,
++        capture_layers: Option<&[usize]>,
++    ) -> Result<(Vec<u32>, usize, Vec<Vec<f32>>), String> {
++        if tokens.is_empty() || tokens.len() > MAX_VERIFY_ROWS {
++            return Err(format!(
++                "laguna verify window {} out of 1..={MAX_VERIFY_ROWS}",
++                tokens.len()
++            ));
++        }
++        if start_pos + tokens.len() > self.limit {
++            return Err(format!(
++                "laguna verify length {} exceeds limit {}",
++                start_pos + tokens.len(),
++                self.limit
++            ));
++        }
++        let gpu = c.gpu()?;
++        self.ensure_kv_for(gpu, start_pos + tokens.len(), start_pos)?;
++        let capture_layers = capture_layers.filter(|cl| !cl.is_empty());
++        let (_, mut ids, mut captured) = self.run_chunk(
++            c,
++            gpu,
++            tokens,
++            start_pos,
++            ChunkMode::VerifyAll,
++            capture_layers,
++            0,
++        )?;
++        if ids.len() != tokens.len() {
++            return Err("laguna verify row count mismatch".into());
++        }
++        let accepted = ids
++            .iter()
++            .zip(&tokens[1..])
++            .take_while(|(a, b)| a == b)
++            .count();
++        let keep = accepted + 1;
++        ids.truncate(keep);
++        if capture_layers.is_some() {
++            captured.truncate(keep);
++        }
++        Ok((ids, 0, captured))
++    }
++
++    fn ensure_kv_for(&mut self, gpu: &Linear, need_pos: usize, used_pos: usize) -> Result<(), String> {
++        for (li, layer) in self.layers.iter().enumerate() {
++            if !layer.is_sliding {
++                self.kv[li].ensure_cap(gpu, need_pos, used_pos)?;
++            }
++        }
++        Ok(())
++    }
++
 +    fn run_chunk(
 +        &mut self,
 +        c: &Checkpoint,
 +        gpu: &Linear,
 +        tokens: &[u32],
 +        base_pos: usize,
-+        need_logits: bool,
-+        emit_greedy: bool,
-+    ) -> Result<(Vec<f32>, Option<u32>), String> {
++        mode: ChunkMode,
++        capture_layers: Option<&[usize]>,
++        capture_skip: usize,
++    ) -> Result<(Vec<f32>, Vec<u32>, Vec<Vec<f32>>), String> {
 +        let count = tokens.len();
 +        if count == 0 || count > self.scratch.cap {
 +            return Err("laguna invalid chunk size".into());
 +        }
 +        let h = self.cfg.hidden;
 +        let eps = self.cfg.eps;
++        let want_logits = matches!(mode, ChunkMode::EmitLast { need_logits: true, .. });
++        let want_greedy_last = matches!(mode, ChunkMode::EmitLast { emit_greedy: true, .. });
++        let verify_all = matches!(mode, ChunkMode::VerifyAll);
++        let n_taps = capture_layers.map_or(0, |cl| cl.len());
++        if n_taps > MAX_CAPTURE_LAYERS {
++            return Err(format!("laguna capture layers {n_taps} exceed max {MAX_CAPTURE_LAYERS}"));
++        }
++        let taps_buf = self.scratch.taps.as_buf();
 +        // Embed on CPU into the shared x_cur buffer.
 +        self.emb_scratch.clear();
 +        self.emb_scratch.reserve(count * h);
@@ -2370,6 +3438,12 @@ index 0000000..d5eac48
 +                shared_out
 +            };
 +
++            let tap_idx = capture_layers.and_then(|cl| cl.iter().position(|&l| l == li));
++            let (tap_dst, tap_stride, tap_offset, tap_flag) = if let Some(ti) = tap_idx {
++                (Some(taps_buf), (n_taps * h) as u32, (ti * h) as u32, 4u32)
++            } else {
++                (None, 0u32, 0u32, 0u32)
++            };
 +            if li + 1 < self.cfg.num_layers {
 +                let next_norm = self.layers[li + 1].input_norm.as_buf();
 +                tape.post_pre_norm_xh(
@@ -2380,20 +3454,20 @@ index 0000000..d5eac48
 +                    Some(x_h),
 +                    Some(x_sum),
 +                    Some(x_norm),
-+                    None,
++                    tap_dst,
 +                    OpsPostPreNormXhParams {
 +                        count: count as u32,
 +                        dim: h as u32,
-+                        flags: next_flags,
-+                        tap_stride: 0,
-+                        tap_offset: 0,
++                        flags: next_flags | tap_flag,
++                        tap_stride,
++                        tap_offset,
 +                        post_eps: eps,
 +                        pre_eps: eps,
 +                        pad0: 0,
 +                    },
 +                );
 +            } else {
-+                // Final residual add; final RMSNorm runs on the last token after the loop.
++                // Final residual add (plus optional DFlash tap capture).
 +                tape.post_pre_norm_xh(
 +                    Some(mlp_res),
 +                    x_cur,
@@ -2402,13 +3476,13 @@ index 0000000..d5eac48
 +                    None,
 +                    None,
 +                    None,
-+                    None,
++                    tap_dst,
 +                    OpsPostPreNormXhParams {
 +                        count: count as u32,
 +                        dim: h as u32,
-+                        flags: 2,
-+                        tap_stride: 0,
-+                        tap_offset: 0,
++                        flags: 2 | tap_flag,
++                        tap_stride,
++                        tap_offset,
 +                        post_eps: eps,
 +                        pre_eps: eps,
 +                        pad0: 0,
@@ -2416,57 +3490,126 @@ index 0000000..d5eac48
 +                );
 +            }
 +        }
-+        // Final norm + lm_head on the last token only.
-+        let head_in = self.scratch.head_in.as_buf();
-+        tape.rms_norm(
-+            x_cur.at((count - 1) * h * 4),
-+            None,
-+            Some(self.final_norm.as_buf()),
-+            head_in,
-+            1,
-+            h,
-+            eps,
-+            0.0,
-+        );
-+        tape.prep_half_sum(head_in, x_h, x_sum, 1, h);
 +        let logits_buf = self.scratch.logits.as_buf();
-+        let fused_greedy = emit_greedy && !need_logits;
-+        if fused_greedy {
-+            tape.lm_head_greedy_prepped(
-+                self.head,
-+                head_in,
++        let n_tiles = (self.cfg.vocab + 511) / 512;
++        let mut head_mode = 0u8; // 0 advance, 1 project logits, 2 single greedy, 3 batch greedy
++        if verify_all {
++            tape.post_pre_norm_xh(
++                None,
++                x_cur,
++                None,
++                Some(self.final_norm.as_buf()),
 +                Some(x_h),
 +                Some(x_sum),
-+                self.scratch.win_ids.as_buf(),
-+                self.scratch.win_vals.as_buf(),
-+                logits_buf,
-+                self.cfg.vocab,
-+                self.cfg.vocab,
-+                0.0,
++                Some(x_norm),
++                None,
++                OpsPostPreNormXhParams {
++                    count: count as u32,
++                    dim: h as u32,
++                    flags: 8 | 16 | 32 | 64,
++                    tap_stride: 0,
++                    tap_offset: 0,
++                    post_eps: eps,
++                    pre_eps: eps,
++                    pad0: 0,
++                },
 +            );
-+        } else {
-+            tape.project_with_prepped_xh(
++            tape.lm_head_batch_prepped(
 +                self.head,
-+                head_in,
++                x_norm,
 +                x_h,
 +                x_sum,
-+                logits_buf,
-+                1,
-+                use_nax,
 +                true,
++                Some(self.scratch.win_ids.as_buf()),
++                Some(self.scratch.win_vals.as_buf()),
++                None,
++                logits_buf,
++                count,
++                h,
++                self.cfg.vocab,
++                self.cfg.vocab,
++                false,
++                0.0,
++                n_tiles,
 +            );
++            head_mode = 3;
++        } else if matches!(mode, ChunkMode::EmitLast { .. }) {
++            let head_in = self.scratch.head_in.as_buf();
++            tape.rms_norm(
++                x_cur.at((count - 1) * h * 4),
++                None,
++                Some(self.final_norm.as_buf()),
++                head_in,
++                1,
++                h,
++                eps,
++                0.0,
++            );
++            tape.prep_half_sum(head_in, x_h, x_sum, 1, h);
++            if want_greedy_last && !want_logits {
++                tape.lm_head_greedy_prepped(
++                    self.head,
++                    head_in,
++                    Some(x_h),
++                    Some(x_sum),
++                    self.scratch.win_ids.as_buf(),
++                    self.scratch.win_vals.as_buf(),
++                    logits_buf,
++                    self.cfg.vocab,
++                    self.cfg.vocab,
++                    0.0,
++                );
++                head_mode = 2;
++            } else {
++                tape.project_with_prepped_xh(
++                    self.head,
++                    head_in,
++                    x_h,
++                    x_sum,
++                    logits_buf,
++                    1,
++                    use_nax,
++                    true,
++                );
++                head_mode = 1;
++            }
 +        }
 +        let res = tape.execute(gpu, &self.experts.slab_handles);
 +        self.tape = tape;
 +        res?;
 +
-+        let greedy = if emit_greedy {
-+            if fused_greedy {
-+                let tiles = (self.cfg.vocab + 511) / 512;
-+                let win_ids = self.scratch.win_ids.as_slice::<u32>(tiles);
-+                let win_vals = self.scratch.win_vals.as_slice::<f32>(tiles);
-+                let mut best = f32::MIN;
-+                let mut best_id = 0usize;
++        let mut winners = Vec::new();
++        if head_mode == 3 {
++            let ids = self.scratch.win_ids.as_slice::<u32>(count * n_tiles);
++            let vals = self.scratch.win_vals.as_slice::<f32>(count * n_tiles);
++            winners.reserve(count);
++            for row in 0..count {
++                let mut best_v = f32::NEG_INFINITY;
++                let mut best_i = u32::MAX;
++                let r_off = row * n_tiles;
++                for (&id, &v) in ids[r_off..r_off + n_tiles]
++                    .iter()
++                    .zip(vals[r_off..r_off + n_tiles].iter())
++                {
++                    if v.is_nan() {
++                        return Err(format!("non-finite laguna logit at row {row}"));
++                    }
++                    if v > best_v || (v == best_v && id < best_i) {
++                        best_v = v;
++                        best_i = id;
++                    }
++                }
++                if !best_v.is_finite() || best_i as usize >= self.cfg.vocab {
++                    return Err(format!("invalid laguna greedy token at row {row}"));
++                }
++                winners.push(best_i);
++            }
++        } else if want_greedy_last && (head_mode == 2 || head_mode == 1) {
++            let mut best = f32::MIN;
++            let mut best_id = 0usize;
++            if head_mode == 2 {
++                let win_ids = self.scratch.win_ids.as_slice::<u32>(n_tiles);
++                let win_vals = self.scratch.win_vals.as_slice::<f32>(n_tiles);
 +                for (&i, &v) in win_ids.iter().zip(win_vals.iter()) {
 +                    let idx = i as usize;
 +                    if idx < self.cfg.vocab && v.is_finite() && (v > best || (v == best && idx < best_id)) {
@@ -2474,34 +3617,35 @@ index 0000000..d5eac48
 +                        best_id = idx;
 +                    }
 +                }
-+                if !best.is_finite() {
-+                    return Err("laguna non-finite logits".into());
-+                }
-+                Some(best_id as u32)
 +            } else {
 +                let logits_slice = self.scratch.logits.as_slice::<f32>(self.cfg.vocab);
-+                let mut best = f32::MIN;
-+                let mut best_id = 0usize;
 +                for (i, &v) in logits_slice.iter().enumerate() {
 +                    if v.is_finite() && v > best {
 +                        best = v;
 +                        best_id = i;
 +                    }
 +                }
-+                if !best.is_finite() {
-+                    return Err("laguna non-finite logits".into());
-+                }
-+                Some(best_id as u32)
 +            }
-+        } else {
-+            None
-+        };
-+        let logits = if need_logits {
++            if !best.is_finite() {
++                return Err("laguna non-finite logits".into());
++            }
++            winners.push(best_id as u32);
++        }
++        let logits = if want_logits && head_mode == 1 {
 +            self.scratch.logits.as_slice::<f32>(self.cfg.vocab).to_vec()
 +        } else {
 +            Vec::new()
 +        };
-+        Ok((logits, greedy))
++        let mut captured = Vec::new();
++        if n_taps > 0 && capture_skip < count {
++            let taps = self.scratch.taps.as_slice::<f32>(count * n_taps * h);
++            captured.reserve(count - capture_skip);
++            for row in capture_skip..count {
++                let off = row * n_taps * h;
++                captured.push(taps[off..off + n_taps * h].to_vec());
++            }
++        }
++        Ok((logits, winners, captured))
 +    }
 +}
 diff --git a/src/lib.rs b/src/lib.rs
@@ -2745,6 +3889,19 @@ index 1507214..b497cd6 100644
      }
  }
  
+diff --git a/src/scheduler.rs b/src/scheduler.rs
+index b422073..cd023c2 100644
+--- a/src/scheduler.rs
++++ b/src/scheduler.rs
+@@ -259,7 +259,7 @@ impl<'a> Scheduler<'a> {
+         // when the core admits a request, never for the whole waiting queue.
+         let mut decoder = checkpoint.decoder_with_max_model_len(max_model_len)?;
+         if lookahead >= Qwen4::BATCH_ROWS || (lookahead != 0 && !decoder.can_verify()) {
+-            return Err("lookahead requires resident Qwen4, Mistral5, Inkling2, or MuseGlimmer attention and at most fifteen drafts".into());
++            return Err("lookahead requires resident Qwen4, Mistral5, Inkling2, MuseGlimmer, or Laguna attention and at most fifteen drafts".into());
+         }
+         let builtin_mtp = dflash.is_none() && lookahead > 0 && decoder.has_builtin_mtp();
+         let model_type = checkpoint
 diff --git a/src/server.rs b/src/server.rs
 index 6d7c6f2..752dbb0 100644
 --- a/src/server.rs

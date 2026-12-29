@@ -238,6 +238,10 @@ Downloaded with the generic `scripts/download-hf-mlx.py` helper into
   (~17.5 GiB on disk, 40 layers, hidden 2048, 10 full + 30 sliding-window
   attention layers, 256 routed experts top-8 + shared expert, vocab 100352,
   4-bit affine g64 weights with 8-bit g64 router gates).
+- `Laguna-XS-2.1-DFlash` — `poolside/Laguna-XS-2.1-DFlash`
+  (~0.9 GiB BF16; official 5-layer DFlash draft with fused QKV, per-head
+  softplus attention gating, per-tap aux hidden norms, and causal block-16
+  drafting over target taps `[1, 13, 25, 33, 39]`).
 
 It runs **natively in Inferrax** (no MLX/oMLX at inference time): the local
 patch adds `src/laguna.rs`, Laguna Metal ops, FP16 KV caches, and a native
@@ -280,7 +284,7 @@ second model copy:
 | Port | Model | Extra flags | Footprint |
 | --- | --- | --- | --- |
 | `127.0.0.1:8082` | `Qwen3.5-9B-4bit` (conductor + general) | `--effort off` `--cc 4` `--prefix-cache-entries 2` | ~4.3–7 GiB |
-| `127.0.0.1:8083` | `Laguna-XS-2.1-4bit` (OpenCode/Smelt coding) | `--effort low` `--cc 1` `--kv-cache fp16` `--prefix-cache-entries 0` | ~17.5–19 GiB |
+| `127.0.0.1:8083` | `Laguna-XS-2.1-4bit` (OpenCode/Smelt coding) | `--effort low` `--cc 1` `--kv-cache fp16` `--prefix-cache-entries 0` `--draft ~/.omlx/models/Laguna-XS-2.1-DFlash` | ~19.5–21 GiB |
 | `127.0.0.1:8081` | `Muse-Glimmer-1.5-30B-MLX-4bit` (optional escalation) | `--kv-cache int8 --draft …assistant --effort low --cc 1` | ~17–22 GiB |
 
 All use `--plain --max-model-len 32k --prefix-cache-disk-size 0` and expose
@@ -306,16 +310,25 @@ auth (any non-empty key, e.g. `inferrax`, is accepted by clients).
   OpenCode/Smelt can pass `reasoning_effort=off` for direct answers. Its
   experts are uploaded once into shared GPU buffers per checkpoint and reused
   by every request decoder.
+- Laguna serves with the official `poolside/Laguna-XS-2.1-DFlash` draft via
+  Inferrax's DFlash2 engine (MxFp4 draft quantization by default, adaptive
+  depth up to 15 drafts). Drafts are non-authoritative: every proposal is
+  verified by the target model. Without a draft directory attached, Laguna
+  falls back to Inferrax prompt/suffix-lookup speculation (`lookahead=8`).
 - SSD disk KV cache is disabled by default: its snapshot exports/restores
   grew Qwen's footprint to ~15 GiB and added several GiB to Cached Files.
   Override with `INFERRAX_PREFIX_CACHE_DISK_SIZE=4g` to enable it.
 
 **Laguna speed (measured on this M5 Pro 16-core GPU, greedy decode):**
 
-- ~106 tok/s short-context decode, ~84 tok/s at ~1.2k context.
-- ~990 tok/s prefill (1,201-token prompt), ~15 s server mount.
-- ~17.5 GiB Metal footprint (~18.8 GiB process footprint); stable across
-  repeated requests.
+- ~106 tok/s short-context decode, ~84 tok/s at ~1.2k context (no draft).
+- With Laguna DFlash draft (adaptive depth, MxFp4): ~120–126 tok/s on
+  162–200-token coding replies (vs ~93–95 without; ~70% draft token
+  acceptance, ~69.7% across a 5-prompt chat batch), `ttft` ~0.10–0.12 s warm.
+- ~990 tok/s prefill (1,201-token prompt), ~15 s server mount (+~1 s for the
+  draft).
+- ~17.5 GiB Metal footprint without draft (~19.7 GiB with draft, ~17.9 GiB
+  Metal); stable across repeated requests.
 
 The local Laguna path uses fused Q/K RMSNorm+RoPE+FP16 KV writes, fused
 softplus head gate + FP16/x_sum prep, fused SwiGLU→x_h/x_sum, fused
@@ -339,7 +352,10 @@ applied to `~/.local/bin/inferrax`; original binary kept as
   therefore defaults Qwen to FP16 and keeps INT8 as an opt-in.
 - Adds native **Laguna XS 2.1** support (model forward, MoE/hybrid-attention
   Metal ops, chat template, poolside_v1 tool/reasoning parsing) with the
-  performance fusions listed above.
+  performance fusions listed above, plus native DFlash draft support
+  (`DFlashLagunaForCausalLM`: fused QKV, per-head softplus gate, aux hidden
+  norms, causal block attention, target hidden taps) and linear verification
+  for prompt-lookup speculation.
 - Caps Inferrax's private Metal buffer pool at 2 GiB / 32 buffers instead of
   160 exact-size buffers, preventing multi-request memory accumulation.
 - Maps model shards shared/read-only and calls `msync(MS_INVALIDATE)` when the
