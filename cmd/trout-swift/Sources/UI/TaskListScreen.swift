@@ -404,7 +404,10 @@ final class TaskRowView: NSView {
             l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             row.addArrangedSubview(l)
         } else if !task.opencodeSession.isEmpty {
-            row.addArrangedSubview(PillView(text: "opencode", icon: "terminal", tint: Theme.accentDeep, background: Theme.accentSoft))
+            let isNative = task.opencodeSession == "native"
+            row.addArrangedSubview(PillView(text: isNative ? "native" : "opencode",
+                                            icon: isNative ? "hammer.fill" : "terminal",
+                                            tint: Theme.accentDeep, background: Theme.accentSoft))
         } else if !task.smeltScreen.isEmpty {
             row.addArrangedSubview(PillView(text: "smelt", icon: "terminal", tint: Theme.textSecondary, background: Theme.hover))
         } else {
