@@ -231,7 +231,7 @@ final class LLMClient {
                 if estimate > trigger {
                     onCompact?()
                     if let compacted = try? await compactOpenAIMessages(
-                        config: config, raw: raw, trigger: trigger, tailBudget: max(400, contextBudget * 2 / 5)
+                        config: config, raw: raw, trigger: trigger, tailBudget: max(400, contextBudget / 4)
                     ) {
                         raw = compacted
                         // Compaction intentionally drops old tool results. A model
@@ -653,10 +653,12 @@ final class LLMClient {
             out.remove(at: 2)
         }
         // A single recent tool output can be much larger than the tail budget.
-        // Shrink the largest retained contents until the compacted history is
-        // safely below the trigger instead of immediately compacting again.
+        // Shrink the largest retained contents until the compacted history has
+        // real headroom below the trigger instead of compacting again on the
+        // very next tool result.
+        let compactTarget = max(800, trigger / 2)
         var guardRounds = 0
-        while Self.estimateConversationTokens(out) > trigger && guardRounds < 12 {
+        while Self.estimateConversationTokens(out) > compactTarget && guardRounds < 16 {
             guardRounds += 1
             var largestIdx = -1
             var largestLen = 0

@@ -238,7 +238,7 @@ struct Config: Codable, Equatable {
     var codingURL: String = "http://127.0.0.1:8083/v1"
     var codingAPIKey: String = "inferrax"
     var codingReasoningEffort: String = "low"
-    var codingContextTokens: Int = 22000
+    var codingContextTokens: Int = 26000
     var worktreeEnabled: Bool = true
     var mxcBinary: String = ""
 
@@ -359,7 +359,13 @@ struct Config: Codable, Equatable {
         codingAPIKey = (try? c.decodeIfPresent(String.self, forKey: .codingAPIKey)) ?? d.codingAPIKey
         codingReasoningEffort = (try? c.decodeIfPresent(String.self, forKey: .codingReasoningEffort)) ?? d.codingReasoningEffort
         let ctxTokens = (try? c.decodeIfPresent(Int.self, forKey: .codingContextTokens)) ?? d.codingContextTokens
-        codingContextTokens = max(2000, min(ctxTokens, 120000))
+        // Bump old defaults (18k/22k); they caused read/compact churn against
+        // the 32k local model window once read_file returned larger blocks.
+        if ctxTokens == 18000 || ctxTokens == 22000 {
+            codingContextTokens = d.codingContextTokens
+        } else {
+            codingContextTokens = max(2000, min(ctxTokens, 120000))
+        }
         worktreeEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .worktreeEnabled)) ?? true
         mxcBinary = c.decodeString(.mxcBinary)
         escalationEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .escalationEnabled)) ?? d.escalationEnabled

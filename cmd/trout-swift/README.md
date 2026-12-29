@@ -496,11 +496,13 @@ aurora, plasma discs, cards, and sheets switch live after saving.
 
 The native agent **auto-compacts** its conversation before each model call:
 when the estimated history exceeds 75% of `coding_context_tokens` (default
-18,000; configurable under **Settings → Coding agent → Context budget**), older
-exchanges are summarized into a compact context note while recent tool results
-are kept (and oversized recent tool outputs are trimmed to fit). This keeps long
-coding sessions under the local model's 32k window without losing the task or
-current edits.
+26,000; old 18k/22k defaults migrate automatically; configurable under
+**Settings → Coding agent → Context budget**), older exchanges are summarized
+into a compact context note while recent tool results are kept (and oversized
+recent tool outputs are trimmed to fit). Compaction targets ~half the trigger
+with a smaller tail budget so it doesn't immediately re-trigger on the next
+file read; `read_file` caps output at 12k chars per call (use `start_line` for
+more) to avoid a single read consuming most of the window.
 
 Pi CLI and OpenCode CLI support are available as fallbacks under
 **Settings → Coding agent**:

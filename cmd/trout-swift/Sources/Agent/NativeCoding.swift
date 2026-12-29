@@ -816,9 +816,9 @@ final class NativeCodingExecutor {
         for idx in start...end {
             let raw = lines[idx - 1]
             var line = raw
-            if line.count > 2000 { line = String(line.prefix(2000)) + "…" }
+            if line.count > 1200 { line = String(line.prefix(1200)) + "…" }
             let numbered = "\(idx): \(line)" + (idx < end ? "\n" : "")
-            if chars + numbered.count > 24_000 {
+            if chars + numbered.count > 12_000 {
                 out += "… (output truncated at \(idx - 1); read again with start_line=\(idx))"
                 return out
             }

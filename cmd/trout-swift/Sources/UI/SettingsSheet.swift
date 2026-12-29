@@ -35,7 +35,7 @@ final class SettingsContentView: FlippedView {
     let codingModelField = makeTextField(placeholder: "Laguna-XS-2.1-4bit", font: Theme.font(11.5, mono: true))
     let codingURLField = makeTextField(placeholder: "http://127.0.0.1:8083/v1", font: Theme.font(11.5, mono: true))
     let codingKeyField = makeTextField(placeholder: "inferrax", font: Theme.font(11.5, mono: true))
-    let codingContextField = makeTextField(placeholder: "22000", font: Theme.font(11.5, mono: true))
+    let codingContextField = makeTextField(placeholder: "26000", font: Theme.font(11.5, mono: true))
     let opencodeBinaryField = makeTextField(placeholder: "auto-detect (opencode on PATH)", font: Theme.font(11.5, mono: true))
     let opencodeModelField = makeTextField(placeholder: "opencode default (e.g. ollama-cloud/deepseek-v4.1-flash)", font: Theme.font(11.5, mono: true))
     let piBinaryField = makeTextField(placeholder: "auto-detect (PATH / login shell)", font: Theme.font(11.5, mono: true))
@@ -437,7 +437,7 @@ final class SettingsContentView: FlippedView {
         if new.codingURL.isEmpty { new.codingURL = "http://127.0.0.1:8083/v1" }
         new.codingAPIKey = codingKeyField.stringValue.trimmingCharacters(in: .whitespaces)
         if new.codingAPIKey.isEmpty { new.codingAPIKey = "inferrax" }
-        new.codingContextTokens = max(2000, min(Int(codingContextField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 22000, 120000))
+        new.codingContextTokens = max(2000, min(Int(codingContextField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 26000, 120000))
         new.opencodeBinary = opencodeBinaryField.stringValue.trimmingCharacters(in: .whitespaces)
         new.opencodeModel = opencodeModelField.stringValue.trimmingCharacters(in: .whitespaces)
         new.piBinary = piBinaryField.stringValue.trimmingCharacters(in: .whitespaces)
