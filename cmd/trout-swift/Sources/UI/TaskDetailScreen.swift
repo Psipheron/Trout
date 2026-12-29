@@ -368,7 +368,8 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         ])
         let title = makeLabel("Sandboxed git worktree", font: Theme.font(12.5, .semibold), color: Theme.text)
         let isNative = task.opencodeSession == "native"
-        let sandboxLabel = isNative ? "native worktree isolation" : (GitWorktreeManager.mxcPath(custom: model.config.mxcBinary) != nil ? "MXC sandbox" : "worktree isolation")
+        let isPi = task.opencodeSession == "pi"
+        let sandboxLabel = isNative ? "native worktree isolation" : (isPi ? "Pi CLI" : (GitWorktreeManager.mxcPath(custom: model.config.mxcBinary) != nil ? "MXC sandbox" : "worktree isolation"))
         var changeNote = ""
         if !task.processing, let info = WorktreeInfo(task: task), let changed = try? GitWorktreeManager.changedPaths(info), !changed.isEmpty {
             changeNote = " · \(changed.count) changed"
@@ -429,7 +430,9 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         let card = CardView(radius: 13, fill: Theme.accentSoft, border: Theme.accent.withAlphaComponent(0.24), shadow: false)
         let plasma = RadialPlasmaView(seedString: task.id, size: 58)
         let native = task.opencodeSession == "native"
-        let t1 = makeLabel(native ? "Native agent is working" : (task.opencodeSession.isEmpty ? "Agent running" : "OpenCode is working"),
+        let isPi = task.opencodeSession == "pi"
+        let workingTitle = native ? "Native agent is working" : (isPi ? "Pi is working" : (task.opencodeSession.isEmpty ? "Agent running" : "OpenCode is working"))
+        let t1 = makeLabel(workingTitle,
                            font: Theme.font(13.5, .semibold), color: Theme.accent)
         let t2 = makeLabel(task.currentActivity.isEmpty ? "Working through the task…" : task.currentActivity,
                            font: Theme.font(12.5), color: Theme.textSecondary)
@@ -456,7 +459,7 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
             rebuildChangesTab(task: task)
             return
         }
-        if !ocRecords.isEmpty || task.opencodeSession == "native" {
+        if !ocRecords.isEmpty || task.opencodeSession == "native" || task.opencodeSession == "pi" {
             let card = OpenCodeSessionCard(task: task, records: ocRecords, model: model)
             threadStack.addArrangedSubview(card)
             card.widthAnchor.constraint(equalTo: threadStack.widthAnchor).isActive = true

@@ -36,12 +36,15 @@ final class OpenCodeSessionCard: CardView {
             icon.heightAnchor.constraint(equalToConstant: 17),
         ])
         let isNative = task.opencodeSession == "native"
-        let title = makeLabel(isNative ? "Native coding agent" : "OpenCode session", font: Theme.font(13.5, .semibold), color: Theme.text)
+        let isPi = task.opencodeSession == "pi"
+        let title = makeLabel(isNative ? "Native coding agent" : (isPi ? "Pi coding agent" : "OpenCode session"), font: Theme.font(13.5, .semibold), color: Theme.text)
         let shortSession = task.opencodeSession.count > 22 ? String(task.opencodeSession.prefix(22)) + "…" : task.opencodeSession
         let projectName = project.isEmpty ? "workspace" : URL(fileURLWithPath: project).lastPathComponent
         let subText: String
         if isNative {
             subText = task.worktreePath.isEmpty ? "\(projectName) · native Swift backend" : "\(projectName) · worktree · native Swift backend"
+        } else if isPi {
+            subText = task.worktreePath.isEmpty ? "\(projectName) · Pi CLI backend" : "\(projectName) · worktree · Pi CLI backend"
         } else {
             subText = task.worktreePath.isEmpty ? "\(projectName) · \(shortSession)" : "\(projectName) · worktree · \(shortSession)"
         }
@@ -135,7 +138,7 @@ final class OpenCodeSessionCard: CardView {
             body.addArrangedSubview(live)
             live.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true
         } else if records.isEmpty {
-            let empty = makeLabel(isNative ? "No coding events yet." : "No OpenCode events yet.", font: Theme.font(12), color: Theme.textMuted)
+            let empty = makeLabel((isNative || isPi) ? "No coding events yet." : "No OpenCode events yet.", font: Theme.font(12), color: Theme.textMuted)
             body.addArrangedSubview(empty)
         }
     }
@@ -416,7 +419,7 @@ final class OpenCodeToolCard: NSView {
         case "read": return ("read", "doc.text", Theme.cyan)
         case "bash", "shell", "exec": return ("bash", "terminal", Theme.success)
         case "grep", "search": return ("grep", "magnifyingglass", Theme.warning)
-        case "glob", "list": return ("glob", "folder", Theme.accent)
+        case "glob", "list", "ls", "find": return ("glob", "folder", Theme.accent)
         case "webfetch", "websearch", "web": return ("web", "globe", Theme.cyan)
         case "todowrite", "todoread", "todo": return ("todo", "checklist", Theme.accentDeep)
         case "task": return ("task", "sparkles", Theme.accentDeep)

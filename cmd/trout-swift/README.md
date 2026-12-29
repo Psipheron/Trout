@@ -56,7 +56,8 @@ original binary.
     server occupying port 8000.
   - `web_search` uses Flounder on `localhost:8000` when it actually answers
     `/search/web` with 200, and otherwise falls back to DuckDuckGo Lite.
-  - Model escalation chain: Qwen 3.5 -> Glimmer 30B -> DeepSeek with the rigid
+  - Configurable model chain (conductor → optional escalation tier → optional
+    final fallback; legacy Glimmer default is retired) with the rigid
     `trout.stage.v1` / `trout.handoff.v1` schema enforced on every transition.
 - Global hold-to-talk dictation hotkey owned by the app (Carbon
   `RegisterEventHotKey`; default F8, configurable in Settings). The sidecar is
@@ -165,24 +166,24 @@ The app reads and writes the same JSON as the Go build:
 Set `TROUT_DATA_DIR` to point at a different data directory (useful for tests
 and snapshots).
 
-## Model escalation chain (Qwen 3.5 → Glimmer 30B → DeepSeek)
+## Model chain
 
-The conductor is a three-tier chain with a **rigid JSON contract between every
-model**:
+The conductor is a configurable chain with a **rigid JSON contract between
+every model**:
 
-1. **Conductor — Qwen 3.5 (`Qwen3.5-9B-4bit`)** via Inferrax at
-   `http://127.0.0.1:8082/v1` (`api_key: inferrax`; configured in Settings →
-   Conductor / primary model). It has the Trout tools and handles normal
-   requests. Served with `--effort off --kv-cache fp16 --max-model-len 32k --cc 4 --prefix-cache-entries 2`.
-2. **Glimmer 30B (`Muse-Glimmer-1.5-30B-MLX-4bit`)** via Inferrax at
-   `http://127.0.0.1:8081/v1`. Triggered when Qwen 3.5 errors, returns
-   invalid schema (after one repair attempt), or explicitly returns
-   `status: "escalate"` with a structured handoff. Also gets a DFlash2
-   speculative-decoding assistant model (`--effort low`).
-3. **DeepSeek (`deepseek-v4.1-flash`)** via Ollama Cloud's OpenAI-compatible
-   endpoint `https://ollama.com/v1` (`OLLAMA_API_KEY` / `DEEPSEEK_API_KEY`).
-   Final fallback when Glimmer is still stuck, errors, or escalates. DeepSeek
-   must answer (escalation not allowed at the final tier).
+1. **Conductor (primary model)** — defaults to local Qwen 3.5 (`Qwen3.5-9B-4bit`)
+   via Inferrax at `http://127.0.0.1:8082/v1` (`api_key: inferrax`; configured
+   in Settings → Conductor / primary model). It has the Trout tools and handles
+   normal requests. Served with `--effort off --kv-cache fp16 --max-model-len 32k --cc 4 --prefix-cache-entries 2`.
+2. **Escalation tier (optional)** — when enabled in Settings → Model chain,
+   triggered if the primary model errors, returns invalid schema (after one
+   repair attempt), or explicitly returns `status: "escalate"` with a structured
+   handoff. The legacy Glimmer 30B default (`http://127.0.0.1:8081/v1`) is
+   retired and disabled automatically; its fields are kept for manual reuse.
+3. **Final fallback** — defaults to DeepSeek (`deepseek-v4.1-flash`) via Ollama
+   Cloud's OpenAI-compatible endpoint `https://ollama.com/v1`
+   (`OLLAMA_API_KEY` / `DEEPSEEK_API_KEY`). Must answer (escalation not allowed
+   at the final tier).
 
 ### Rigid schema (`trout.stage.v1` / `trout.handoff.v1`)
 
@@ -210,7 +211,7 @@ prior tool actions, and context. The UI shows escalation notes (`Model chain:
 …`) and labels each reply with `via qwen3.5`, `via glimmer 30B`, or
 `via deepseek`.
 
-Configure the chain in **Settings → Model escalation chain** (config keys:
+Configure the chain in **Settings → Model chain** (config keys:
 `escalation_enabled`, `escalation_model`, `escalation_url`,
 `escalation_api_key`, `deepseek_enabled`, `deepseek_model`, `deepseek_url`,
 `deepseek_api_key`). The home config has been populated with the working setup
@@ -497,11 +498,22 @@ are kept (and oversized recent tool outputs are trimmed to fit). This keeps long
 coding sessions under the local model's 32k window without losing the task or
 current edits.
 
-OpenCode CLI support is still available as a fallback: set
-`coding_backend` to `"opencode"` under **Settings → Coding agent** and configure
-`opencode_binary` / `opencode_model`. In that mode the existing OpenCode JSON
-timeline (`~/.task-agent/opencode/<task>.json`) and MXC worktree sandbox are
-used. The default native backend does not launch or require OpenCode.
+Pi CLI and OpenCode CLI support are available as fallbacks under
+**Settings → Coding agent**:
+
+- **Pi** (`coding_backend: "pi"`): auto-detects `pi` (or set `pi_binary`),
+  optional `pi_model` (passed as `--model`) and `pi_args` (extra flags). Runs
+  `pi --mode json --approve --session-id trout-<task> -- <prompt>` in the task
+  worktree, with global `~/.pi/agent` and project `.pi/` extensions, skills,
+  prompt templates, and `AGENTS.md` left enabled. If the task prompt starts
+  with `/`, it is passed through untouched so Pi custom extension commands,
+  `/skill:name`, and prompt templates execute. Its JSONL events stream into the
+  shared timeline (`~/.task-agent/opencode/<task>.json`) as tool cards and
+  assistant text; compaction and extension errors are surfaced too.
+- **OpenCode** (`coding_backend: "opencode"`): configure `opencode_binary` /
+  `opencode_model`; the existing OpenCode JSON timeline and MXC worktree
+  sandbox are used. The default native backend does not launch or require
+  either CLI.
 
 ### Integrated terminal
 

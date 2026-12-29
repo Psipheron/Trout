@@ -348,15 +348,16 @@ final class AppModel: ObservableObject {
     /// (and its child server), which aborts the in-flight model turn.
     func stopTask(_ taskID: String) {
         let killedOpenCode = OpenCodeRunner.cancel(taskID: taskID)
+        let killedPi = PiRunner.cancel(taskID: taskID)
         let killedNative = NativeCodingRunner.cancel(taskID: taskID)
-        let killed = killedOpenCode || killedNative
+        let killed = killedOpenCode || killedPi || killedNative
         if killed {
-            TaskStore.setActivity(taskID, "Stopping OpenCode…")
+            TaskStore.setActivity(taskID, "Stopping agent…")
         }
         TaskStore.setStatus(taskID, .todo)
         TaskStore.setNotifyOnFinish(taskID, false)
         refresh()
-        showStatus(killed ? "Stopping OpenCode…" : "Stop requested")
+        showStatus(killed ? "Stopping agent…" : "Stop requested")
     }
 
     func approveChanges(taskID: String) {

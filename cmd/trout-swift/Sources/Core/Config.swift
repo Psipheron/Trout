@@ -229,6 +229,9 @@ struct Config: Codable, Equatable {
 
     var opencodeBinary: String = ""
     var opencodeModel: String = ""
+    var piBinary: String = ""
+    var piModel: String = ""
+    var piArgs: String = ""
     var codingBackend: String = "native"
     var codingModel: String = "Laguna-XS-2.1-4bit"
     var codingURL: String = "http://127.0.0.1:8083/v1"
@@ -238,10 +241,10 @@ struct Config: Codable, Equatable {
     var worktreeEnabled: Bool = true
     var mxcBinary: String = ""
 
-    // Model escalation chain: conductor (Qwen 3.5) -> Glimmer 30B -> DeepSeek.
-    var escalationEnabled: Bool = true
-    var escalationModel: String = "Muse-Glimmer-1.5-30B-MLX-4bit"
-    var escalationURL: String = "http://127.0.0.1:8081/v1"
+    // Model chain: conductor -> optional escalation tier -> optional final fallback.
+    var escalationEnabled: Bool = false
+    var escalationModel: String = ""
+    var escalationURL: String = ""
     var escalationAPIKey: String = "inferrax"
     var deepseekEnabled: Bool = true
     var deepseekModel: String = "deepseek-v4.1-flash"
@@ -275,6 +278,9 @@ struct Config: Codable, Equatable {
         case voiceHotkey = "voice_hotkey"
         case opencodeBinary = "opencode_binary"
         case opencodeModel = "opencode_model"
+        case piBinary = "pi_binary"
+        case piModel = "pi_model"
+        case piArgs = "pi_args"
         case codingBackend = "coding_backend"
         case codingModel = "coding_model"
         case codingURL = "coding_url"
@@ -337,8 +343,11 @@ struct Config: Codable, Equatable {
         voiceHotkey = hotkey.isEmpty ? defaultDictationHotkey : hotkey
         opencodeBinary = c.decodeString(.opencodeBinary)
         opencodeModel = c.decodeString(.opencodeModel)
-        let backend = (try? c.decodeIfPresent(String.self, forKey: .codingBackend)) ?? d.codingBackend
-        codingBackend = backend.lowercased() == "opencode" ? "opencode" : "native"
+        piBinary = c.decodeString(.piBinary)
+        piModel = c.decodeString(.piModel)
+        piArgs = c.decodeString(.piArgs)
+        let backend = ((try? c.decodeIfPresent(String.self, forKey: .codingBackend)) ?? d.codingBackend).lowercased()
+        codingBackend = ["opencode", "pi"].contains(backend) ? backend : "native"
         codingModel = (try? c.decodeIfPresent(String.self, forKey: .codingModel)) ?? d.codingModel
         if codingModel.trimmingCharacters(in: .whitespaces).isEmpty { codingModel = d.codingModel }
         codingURL = (try? c.decodeIfPresent(String.self, forKey: .codingURL)) ?? d.codingURL
@@ -353,6 +362,12 @@ struct Config: Codable, Equatable {
         escalationModel = (try? c.decodeIfPresent(String.self, forKey: .escalationModel)) ?? d.escalationModel
         escalationURL = (try? c.decodeIfPresent(String.self, forKey: .escalationURL)) ?? d.escalationURL
         escalationAPIKey = (try? c.decodeIfPresent(String.self, forKey: .escalationAPIKey)) ?? d.escalationAPIKey
+        // The old default Glimmer 30B tier is retired; keep its fields intact
+        // so it can be re-enabled manually, but don't route to the stopped service.
+        if escalationModel == "Muse-Glimmer-1.5-30B-MLX-4bit",
+           escalationURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == "http://127.0.0.1:8081/v1" {
+            escalationEnabled = false
+        }
         deepseekEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .deepseekEnabled)) ?? d.deepseekEnabled
         deepseekModel = (try? c.decodeIfPresent(String.self, forKey: .deepseekModel)) ?? d.deepseekModel
         deepseekURL = (try? c.decodeIfPresent(String.self, forKey: .deepseekURL)) ?? d.deepseekURL

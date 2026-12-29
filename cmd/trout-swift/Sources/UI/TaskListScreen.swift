@@ -405,7 +405,8 @@ final class TaskRowView: NSView {
             row.addArrangedSubview(l)
         } else if !task.opencodeSession.isEmpty {
             let isNative = task.opencodeSession == "native"
-            row.addArrangedSubview(PillView(text: isNative ? "native" : "opencode",
+            let isPi = task.opencodeSession == "pi"
+            row.addArrangedSubview(PillView(text: isNative ? "native" : (isPi ? "pi" : "opencode"),
                                             icon: isNative ? "hammer.fill" : "terminal",
                                             tint: Theme.accentDeep, background: Theme.accentSoft))
         } else if !task.smeltScreen.isEmpty {

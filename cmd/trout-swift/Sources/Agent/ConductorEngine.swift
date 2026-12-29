@@ -310,8 +310,9 @@ final class ConductorEngine {
     private func stopTask(_ input: [String: Any]) throws -> String {
         let task = try lookupTask(input)
         let killedOpenCode = OpenCodeRunner.cancel(taskID: task.id)
+        let killedPi = PiRunner.cancel(taskID: task.id)
         let killedNative = NativeCodingRunner.cancel(taskID: task.id)
-        let killed = killedOpenCode || killedNative
+        let killed = killedOpenCode || killedPi || killedNative
         if killed { TaskStore.setActivity(task.id, "Stopping agent…") }
         _ = TaskStore.setStatus(task.id, .todo)
         _ = TaskStore.setNotifyOnFinish(task.id, false)

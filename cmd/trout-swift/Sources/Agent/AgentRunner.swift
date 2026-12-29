@@ -77,6 +77,18 @@ final class AgentRunner {
         // Coding tasks use the native Swift backend by default. OpenCode is
         // only used when explicitly selected in Settings.
         if task.effectiveCategory == .coding {
+            if runConfig.codingBackend == "pi" {
+                if let binary = PiRunner.findBinary(custom: runConfig.piBinary) {
+                    await runPi(task: task, config: runConfig, binary: binary)
+                    return
+                }
+                let msg = "pi binary not found. Install Pi or set the Pi binary path in Settings."
+                _ = TaskStore.addComment(taskID: taskID, author: "agent", body: "*Pi coding error: \(msg)*")
+                TaskStore.queueFinishNotice(taskID: taskID, kind: "failed",
+                                            message: "I couldn't finish \(task.title): \(msg)")
+                _ = TaskStore.setStatus(taskID, .todo)
+                return
+            }
             if runConfig.codingBackend != "opencode" {
                 await runNativeCoding(task: task, config: runConfig)
                 return
@@ -264,6 +276,107 @@ final class AgentRunner {
         }
         var body = result.text.isEmpty ? "Done." : result.text
         if let error = result.error { body += "\n\n*Native coding note: \(error)*" }
+        _ = TaskStore.addComment(taskID: taskID, author: "agent", body: body, files: resultFiles)
+        _ = TaskStore.finalizeRun(taskID)
+        TaskStore.queueFinishNotice(taskID: taskID, kind: "done", message: "Done: \(title).")
+    }
+
+    // MARK: - Pi coding sessions
+
+    private func runPi(task: Task, config: Config, binary: String) async {
+        let taskID = task.id
+        let fm = FileManager.default
+        var project = task.projectPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        var isDir: ObjCBool = false
+        if project.isEmpty || !fm.fileExists(atPath: project, isDirectory: &isDir) || !isDir.boolValue {
+            let configured = config.effectiveWorkDir
+            if !configured.isEmpty { project = configured }
+        }
+        if !project.isEmpty, !project.hasPrefix("/") {
+            project = Paths.expandPath(project)
+        }
+        if project.isEmpty { project = Paths.defaultWorkspace.path }
+
+        var worktree: WorktreeInfo?
+        var runDirectory = project
+        if config.worktreeEnabled, GitWorktreeManager.isGitRepo(project) {
+            if let info = try? GitWorktreeManager.createOrReuse(project: project, taskID: taskID,
+                                                                 existing: WorktreeInfo(task: task)) {
+                worktree = info
+                runDirectory = info.path
+                TaskStore.setWorktree(taskID, repo: info.repo, path: info.path, branch: info.branch,
+                                      baseBranch: info.baseBranch, baseHead: info.baseHead)
+            }
+        }
+
+        let isFirst = task.comments.isEmpty
+        let lastUser = task.comments.last(where: { $0.author == "user" })?.body
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let prompt: String
+        if lastUser.hasPrefix("/") {
+            // Preserve Pi slash commands (extensions, /skill:name, prompt
+            // templates) exactly as typed instead of wrapping them in task text.
+            prompt = lastUser
+        } else if lastUser.isEmpty && task.title.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
+            prompt = task.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if let last = task.comments.last, last.author == "user" {
+            prompt = isFirst ? "Task: \(task.title)\n\n\(last.body)" : last.body
+        } else if !lastUser.isEmpty {
+            prompt = lastUser
+        } else {
+            prompt = "Task: \(task.title)\n\n\(task.description.isEmpty ? task.title : task.description)\n\nWork autonomously in this project, make the requested changes directly, run relevant checks if useful, and finish with a concise summary."
+        }
+
+        let sessionID = PiRunner.sessionID(for: taskID)
+        _ = TaskStore.setOpenCode(taskID, session: "pi", project: project)
+        OpenCodeStore.upsert(taskID: taskID, record: OpenCodeRecord(kind: "user", text: prompt))
+        TaskStore.setProcessing(taskID, true)
+        TaskStore.setActivity(taskID, "Starting Pi…")
+        defer {
+            TaskStore.setProcessing(taskID, false)
+            TaskStore.setActivity(taskID, "")
+        }
+
+        let result = await PiRunner.run(
+            binary: binary,
+            taskID: taskID,
+            taskTitle: task.title,
+            prompt: prompt,
+            project: runDirectory,
+            worktree: worktree,
+            sessionID: sessionID,
+            config: config,
+            onActivity: { activity in TaskStore.setActivity(taskID, activity) }
+        )
+
+        var resultFiles = result.files
+        if let worktree {
+            let changed = GitWorktreeManager.changedPaths(worktree)
+            if !changed.isEmpty {
+                resultFiles = changed
+            } else {
+                GitWorktreeManager.discard(worktree, taskID: taskID)
+                TaskStore.clearWorktree(taskID)
+            }
+        }
+        let title = task.title
+        if result.cancelled {
+            _ = TaskStore.setStatus(taskID, .todo)
+            _ = TaskStore.setNotifyOnFinish(taskID, false)
+            return
+        }
+        if let error = result.error {
+            OpenCodeStore.upsert(taskID: taskID, record: OpenCodeRecord(kind: "error", text: error))
+        }
+        if let error = result.error, result.text.isEmpty {
+            _ = TaskStore.addComment(taskID: taskID, author: "agent", body: "*Pi coding error: \(error)*")
+            TaskStore.queueFinishNotice(taskID: taskID, kind: "failed",
+                                        message: "I couldn't finish \(title): \(error)")
+            _ = TaskStore.setStatus(taskID, .todo)
+            return
+        }
+        var body = result.text.isEmpty ? "Done." : result.text
+        if let error = result.error { body += "\n\n*Pi coding note: \(error)*" }
         _ = TaskStore.addComment(taskID: taskID, author: "agent", body: body, files: resultFiles)
         _ = TaskStore.finalizeRun(taskID)
         TaskStore.queueFinishNotice(taskID: taskID, kind: "done", message: "Done: \(title).")

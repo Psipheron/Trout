@@ -35,13 +35,16 @@ final class SettingsContentView: FlippedView {
     let codingContextField = makeTextField(placeholder: "22000", font: Theme.font(11.5, mono: true))
     let opencodeBinaryField = makeTextField(placeholder: "auto-detect (opencode on PATH)", font: Theme.font(11.5, mono: true))
     let opencodeModelField = makeTextField(placeholder: "opencode default (e.g. ollama-cloud/deepseek-v4.1-flash)", font: Theme.font(11.5, mono: true))
+    let piBinaryField = makeTextField(placeholder: "auto-detect (pi on PATH)", font: Theme.font(11.5, mono: true))
+    let piModelField = makeTextField(placeholder: "Pi default (e.g. provider/model:high)", font: Theme.font(11.5, mono: true))
+    let piArgsField = makeTextField(placeholder: "optional extra flags, e.g. -e ./extension.ts", font: Theme.font(11.5, mono: true))
     let worktreeEnabled = NSButton(checkboxWithTitle: "Sandbox coding in a git worktree (with MXC when available)", target: nil, action: nil)
     let mxcBinaryField = makeTextField(placeholder: "auto-detect (mxc-exec-mac)", font: Theme.font(11.5, mono: true))
-    let escalationEnabled = NSButton(checkboxWithTitle: "Escalate to Glimmer 30B when Qwen 3.5 is stuck or fails", target: nil, action: nil)
-    let escalationModelField = makeTextField(placeholder: "Muse-Glimmer-1.5-30B-MLX-4bit", font: Theme.font(11.5, mono: true))
-    let escalationURLField = makeTextField(placeholder: "http://127.0.0.1:8081/v1", font: Theme.font(11.5, mono: true))
-    let escalationKeyField = makeTextField(placeholder: "inferrax", font: Theme.font(11.5, mono: true))
-    let deepseekEnabled = NSButton(checkboxWithTitle: "Final fallback: query DeepSeek for solutions", target: nil, action: nil)
+    let escalationEnabled = NSButton(checkboxWithTitle: "Escalate to this tier when the primary model is stuck or fails", target: nil, action: nil)
+    let escalationModelField = makeTextField(placeholder: "Escalation model name", font: Theme.font(11.5, mono: true))
+    let escalationURLField = makeTextField(placeholder: "OpenAI-compatible URL", font: Theme.font(11.5, mono: true))
+    let escalationKeyField = makeTextField(placeholder: "API key", font: Theme.font(11.5, mono: true))
+    let deepseekEnabled = NSButton(checkboxWithTitle: "Final fallback: query this model for solutions", target: nil, action: nil)
     let deepseekModelField = makeTextField(placeholder: "deepseek-v4.1-flash", font: Theme.font(11.5, mono: true))
     let deepseekURLField = makeTextField(placeholder: "https://ollama.com/v1", font: Theme.font(11.5, mono: true))
     let deepseekKeyField = NSSecureTextField()
@@ -91,15 +94,22 @@ final class SettingsContentView: FlippedView {
         hotkeyField.stringValue = cfg.voiceHotkey
         voiceBinaryField.stringValue = cfg.voiceBinary
         voiceSocketField.stringValue = cfg.voiceSocket
-        codingBackendPopup.addItems(withTitles: ["Native (Swift)", "OpenCode CLI"])
+        codingBackendPopup.addItems(withTitles: ["Native (Swift)", "OpenCode CLI", "Pi CLI"])
         codingBackendPopup.font = Theme.font(12.5)
-        codingBackendPopup.selectItem(at: cfg.codingBackend == "opencode" ? 1 : 0)
+        switch cfg.codingBackend {
+        case "opencode": codingBackendPopup.selectItem(at: 1)
+        case "pi": codingBackendPopup.selectItem(at: 2)
+        default: codingBackendPopup.selectItem(at: 0)
+        }
         codingModelField.stringValue = cfg.codingModel
         codingURLField.stringValue = cfg.codingURL
         codingKeyField.stringValue = cfg.codingAPIKey
         codingContextField.stringValue = "\(cfg.codingContextTokens)"
         opencodeBinaryField.stringValue = cfg.opencodeBinary
         opencodeModelField.stringValue = cfg.opencodeModel
+        piBinaryField.stringValue = cfg.piBinary
+        piModelField.stringValue = cfg.piModel
+        piArgsField.stringValue = cfg.piArgs
         worktreeEnabled.state = cfg.worktreeEnabled ? .on : .off
         mxcBinaryField.stringValue = cfg.mxcBinary
         escalationEnabled.state = cfg.escalationEnabled ? .on : .off
@@ -254,7 +264,7 @@ final class SettingsContentView: FlippedView {
     }
 
     private func providerCard() -> NSView {
-        card("Conductor / primary model (Qwen 3.5)", "Used first by the conductor and for task classification/agents. Escalation tiers are configured below.", rows: [
+        card("Conductor / primary model", "Used first by the conductor and for task classification/agents. The rest of the model chain is configured below.", rows: [
             row("Provider", providerPopup),
             row("Model", well(modelField)),
             row("API key", well(apiKeyField)),
@@ -277,18 +287,33 @@ final class SettingsContentView: FlippedView {
     }
 
     private func modelChainCard() -> NSView {
+        var stages: [String] = []
+        let primary = cfg.model.trimmingCharacters(in: .whitespaces)
+        stages.append(primary.isEmpty ? "primary" : primary)
+        if cfg.escalationEnabled {
+            let m = cfg.escalationModel.trimmingCharacters(in: .whitespaces)
+            if !m.isEmpty { stages.append(m) }
+        }
+        if cfg.deepseekEnabled {
+            let m = cfg.deepseekModel.trimmingCharacters(in: .whitespaces)
+            if !m.isEmpty { stages.append(m) }
+        }
+        let chainLine = stages.joined(separator: "  →  ")
+        let chainLabel = makeLabel(chainLine, font: Theme.font(11.5, .semibold, mono: true),
+                                   color: Theme.textSecondary, lines: 2)
         let schemaRow = makeHStack(spacing: 7, views: [
             makeSymbolView("checkmark.shield.fill", size: 11, weight: .semibold, color: Theme.success),
             makeLabel("Rigid schema always enforced: trout.stage.v1 + trout.handoff.v1 (strict JSON, validated, one repair then automatic escalation).",
                       font: Theme.font(11.5, .medium), color: Theme.textSecondary, lines: 3),
         ])
-        return card("Model escalation chain · Qwen 3.5 → Glimmer 30B → DeepSeek",
-                    "The conductor uses the provider/model above (Qwen 3.5). If it errors, returns invalid schema, or escalates with a structured handoff, Glimmer 30B tries next; if still stuck, DeepSeek is queried for a solution.", rows: [
-            row("Glimmer", escalationEnabled),
+        return card("Model chain",
+                    "Tiers are tried in order: the primary model above, then the escalation tier, then the final fallback. Each stage is skipped when disabled, and failures, invalid schema, or structured handoffs advance to the next stage.", rows: [
+            row("Chain", chainLabel),
+            row("Escalation", escalationEnabled),
             row("Model", well(escalationModelField)),
             row("OpenAI URL", well(escalationURLField)),
             row("API key", well(escalationKeyField)),
-            row("DeepSeek", deepseekEnabled),
+            row("Final fallback", deepseekEnabled),
             row("Model", well(deepseekModelField)),
             row("OpenAI URL", well(deepseekURLField)),
             row("API key", well(deepseekKeyField)),
@@ -297,7 +322,7 @@ final class SettingsContentView: FlippedView {
     }
 
     private func codingCard() -> NSView {
-        card("Coding agent · native Swift backend + worktree", "The native backend runs a single built-in agent in Swift with glob, ripgrep/grep, ranged read, exact edit, write, and bounded shell tools — no Node or background daemon. With worktrees enabled, a git worktree is created per task and changes are reviewed, applied, or discarded from the task header. OpenCode CLI remains selectable as a fallback.", rows: [
+        card("Coding agent · native Swift backend + worktree", "The native backend runs a single built-in agent in Swift with glob, ripgrep/grep, ranged read, exact edit, write, and bounded shell tools — no Node or background daemon. OpenCode CLI and Pi CLI are selectable fallbacks. Pi runs with project trust so its extensions, skills, prompt templates, custom slash commands, and AGENTS.md resources are available; with worktrees enabled, changes are reviewed, applied, or discarded from the task header.", rows: [
             row("Backend", codingBackendPopup),
             row("Native model", well(codingModelField)),
             row("Native URL", well(codingURLField)),
@@ -306,6 +331,9 @@ final class SettingsContentView: FlippedView {
             row("Worktree sandbox", worktreeEnabled),
             row("opencode binary", well(opencodeBinaryField)),
             row("OpenCode model", well(opencodeModelField)),
+            row("Pi binary", well(piBinaryField)),
+            row("Pi model", well(piModelField)),
+            row("Pi extra args", well(piArgsField)),
             row("MXC binary", well(mxcBinaryField)),
         ])
     }
@@ -350,7 +378,11 @@ final class SettingsContentView: FlippedView {
         new.voiceHotkey = hk.isEmpty ? defaultDictationHotkey : hk
         new.voiceBinary = voiceBinaryField.stringValue.trimmingCharacters(in: .whitespaces)
         new.voiceSocket = voiceSocketField.stringValue.trimmingCharacters(in: .whitespaces)
-        new.codingBackend = codingBackendPopup.indexOfSelectedItem == 1 ? "opencode" : "native"
+        switch codingBackendPopup.indexOfSelectedItem {
+        case 1: new.codingBackend = "opencode"
+        case 2: new.codingBackend = "pi"
+        default: new.codingBackend = "native"
+        }
         new.codingModel = codingModelField.stringValue.trimmingCharacters(in: .whitespaces)
         if new.codingModel.isEmpty { new.codingModel = "Laguna-XS-2.1-4bit" }
         new.codingURL = codingURLField.stringValue.trimmingCharacters(in: .whitespaces)
@@ -360,6 +392,9 @@ final class SettingsContentView: FlippedView {
         new.codingContextTokens = max(2000, min(Int(codingContextField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 22000, 120000))
         new.opencodeBinary = opencodeBinaryField.stringValue.trimmingCharacters(in: .whitespaces)
         new.opencodeModel = opencodeModelField.stringValue.trimmingCharacters(in: .whitespaces)
+        new.piBinary = piBinaryField.stringValue.trimmingCharacters(in: .whitespaces)
+        new.piModel = piModelField.stringValue.trimmingCharacters(in: .whitespaces)
+        new.piArgs = piArgsField.stringValue.trimmingCharacters(in: .whitespaces)
         new.worktreeEnabled = worktreeEnabled.state == .on
         new.mxcBinary = mxcBinaryField.stringValue.trimmingCharacters(in: .whitespaces)
         new.escalationEnabled = escalationEnabled.state == .on
