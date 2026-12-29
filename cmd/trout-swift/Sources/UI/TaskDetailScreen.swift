@@ -18,6 +18,7 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
     private var lastCommentsCount = -1
     private var liveAgentView: NativeAgentLiveView?
     private var observers: [NSObjectProtocol] = []
+    private var selectedDetailTab = 0
 
     override var isFlipped: Bool { true }
 
@@ -300,6 +301,23 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         meta.addArrangedSubview(makeLabel("created \(TextUtil.relativeTime(task.createdAt))", font: Theme.font(11.5), color: Theme.textFaint))
         headerViews.append(meta)
 
+        if task.isCodingTask {
+            let segmented = NSSegmentedControl(labels: ["Conversation", "Changes"],
+                                               trackingMode: .selectOne,
+                                               target: self,
+                                               action: #selector(detailTabChanged(_:)))
+            segmented.segmentStyle = .rounded
+            segmented.controlSize = .regular
+            segmented.selectedSegment = selectedDetailTab
+            segmented.translatesAutoresizingMaskIntoConstraints = false
+            let tabRow = makeHStack(spacing: 8, views: [
+                segmented,
+                makeLabel(selectedDetailTab == 0 ? "Timeline, comments, and live agent output" : "Files changed in the task worktree / sandbox",
+                          font: Theme.font(11), color: Theme.textMuted),
+            ])
+            headerViews.append(tabRow)
+        }
+
         if !task.worktreePath.isEmpty {
             headerViews.append(makeWorktreeBanner(task: task))
         }
@@ -362,13 +380,14 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         let col = makeVStack(spacing: 2, views: [title, sub])
         col.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         var trailing: [NSView] = []
+        // Live git diff is useful during a run as well as after it finishes.
+        trailing.append(ButtonView(title: "Git diff", icon: "doc.text.magnifyingglass", style: .secondary) { [weak self] in
+            self?.model.openWorktreeDiff(taskID: task.id)
+        })
         if task.processing {
             trailing.append(PillView(text: "running", icon: "circle.lefthalf.filled", tint: Theme.accent,
                                      background: Theme.accentSoft, bold: true))
         } else {
-            trailing.append(ButtonView(title: "Review", icon: "doc.text.magnifyingglass", style: .secondary) { [weak self] in
-                self?.model.openWorktreeDiff(taskID: task.id)
-            })
             trailing.append(ButtonView(title: "Apply", icon: "checkmark", style: .soft) { [weak self] in
                 self?.confirmApplyWorktree(taskID: task.id)
             })
@@ -433,6 +452,10 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         clearSubviews(threadStack)
         let ocRecords = task.isCodingTask ? OpenCodeStore.load(taskID: task.id) : []
         liveAgentView = nil
+        if task.isCodingTask && selectedDetailTab == 1 {
+            rebuildChangesTab(task: task)
+            return
+        }
         if !ocRecords.isEmpty || task.opencodeSession == "native" {
             let card = OpenCodeSessionCard(task: task, records: ocRecords, model: model)
             threadStack.addArrangedSubview(card)
@@ -468,6 +491,78 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
             DispatchQueue.main.async { [weak self] in self?.scrollToBottom(animated: true) }
         } else {
             DispatchQueue.main.async { [weak self] in self?.scrollToBottom(animated: false) }
+        }
+    }
+
+    @objc private func detailTabChanged(_ sender: NSSegmentedControl) {
+        selectDetailTab(sender.selectedSegment)
+    }
+
+    private func selectDetailTab(_ index: Int) {
+        let next = index == 1 ? 1 : 0
+        guard next != selectedDetailTab else { return }
+        selectedDetailTab = next
+        refresh()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.scrollView.contentView.scroll(to: .zero)
+            self.scrollView.reflectScrolledClipView(self.scrollView.contentView)
+        }
+    }
+
+    private func rebuildChangesTab(task: Task) {
+        clearSubviews(threadStack)
+        let loaded = TaskDiffLoader.load(task: task, config: model.config)
+        if loaded.files.isEmpty {
+            let card = CardView(radius: 14, fill: Theme.glassStrong, border: Theme.border, shadow: true)
+            let icon = makeSymbolView("doc.text.magnifyingglass", size: 24, weight: .light, color: Theme.textFaint)
+            let title = makeLabel("No file differences yet", font: Theme.font(14, .semibold), color: Theme.textSecondary, alignment: .center)
+            let msg = makeLabel(loaded.source.isEmpty
+                ? "Run the coding agent to create changes in its worktree or sandbox."
+                : "\(loaded.source) has no changed files yet.",
+                font: Theme.font(12), color: Theme.textMuted, lines: 3, alignment: .center)
+            let refreshButton = ButtonView(title: "Refresh", icon: "arrow.clockwise", style: .soft) { [weak self] in self?.refresh() }
+            let stack = makeVStack(spacing: 10, alignment: .centerX, views: [icon, title, msg, refreshButton])
+            stack.pin(to: card, insets: NSEdgeInsets(top: 30, left: 20, bottom: 30, right: 20))
+            threadStack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: threadStack.widthAnchor).isActive = true
+            return
+        }
+        // Summary header
+        let header = CardView(radius: 13, fill: Theme.glassStrong, border: Theme.border, shadow: true)
+        let title = makeLabel("\(loaded.files.count) changed file\(loaded.files.count == 1 ? "" : "s")",
+                              font: Theme.font(13.5, .semibold), color: Theme.text)
+        let subtitle = makeLabel(loaded.source, font: Theme.font(11, .regular, mono: true), color: Theme.textMuted)
+        subtitle.lineBreakMode = .byTruncatingMiddle
+        let titleCol = makeVStack(spacing: 2, views: [title, subtitle])
+        titleCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        var actions: [NSView] = [
+            ButtonView(title: "Refresh", icon: "arrow.clockwise", style: .ghost) { [weak self] in self?.refresh() },
+        ]
+        if loaded.hasWorktree {
+            actions.append(ButtonView(title: "Open full diff", icon: "arrow.up.left.and.arrow.down.right", style: .secondary) { [weak self, weak model] in
+                model?.openWorktreeDiff(taskID: task.id)
+            })
+        }
+        if task.processing {
+            actions.append(PillView(text: "live", icon: "circle.lefthalf.filled", tint: Theme.accent, background: Theme.accentSoft, bold: true))
+        } else if loaded.hasWorktree {
+            actions.append(ButtonView(title: "Apply", icon: "checkmark", style: .soft) { [weak self] in
+                self?.confirmApplyWorktree(taskID: task.id)
+            })
+            actions.append(ButtonView(title: "Discard", icon: "xmark", style: .danger) { [weak self] in
+                self?.confirmDiscardWorktree(taskID: task.id)
+            })
+        }
+        let headerRow = makeHStack(spacing: 8, views: [makeSymbolView("doc.text.magnifyingglass", size: 14, weight: .semibold, color: Theme.accent), titleCol, spacer()] + actions)
+        headerRow.pin(to: header, insets: NSEdgeInsets(top: 12, left: 13, bottom: 12, right: 13))
+        threadStack.addArrangedSubview(header)
+        header.widthAnchor.constraint(equalTo: threadStack.widthAnchor).isActive = true
+
+        for file in loaded.files {
+            let card = TaskDiffFileCard(file: file)
+            threadStack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: threadStack.widthAnchor).isActive = true
         }
     }
 
@@ -1013,4 +1108,157 @@ final class NativeAgentLiveView: CardView {
         needsLayout = true
         superview?.needsLayout = true
     }
+}
+
+// MARK: - Task differences tab
+
+struct TaskDiffFile {
+    var path: String
+    var status: String
+    var diff: String
+}
+
+struct TaskDiffLoadResult {
+    var files: [TaskDiffFile] = []
+    var source: String = ""
+    var hasWorktree: Bool = false
+}
+
+enum TaskDiffLoader {
+    static func load(task: Task, config: Config) -> TaskDiffLoadResult {
+        var result = TaskDiffLoadResult()
+        if let info = WorktreeInfo(task: task) {
+            result.hasWorktree = true
+            if let files = try? GitWorktreeManager.changedFiles(info) {
+                result.files = files.map { TaskDiffFile(path: $0.path, status: $0.status, diff: $0.diff) }
+                result.source = "git worktree · \(info.branch)"
+                return result
+            }
+            result.source = "git worktree · \(info.branch)"
+        }
+        if let changes = task.comments.reversed().compactMap({ $0.changes }).first {
+            result.files = changes.files.map {
+                TaskDiffFile(path: $0.path, status: $0.status, diff: $0.diff ?? "(no diff available)")
+            }
+            result.source = "sandbox change set · \(changes.status) · \(URL(fileURLWithPath: changes.sourceDir).lastPathComponent)"
+            return result
+        }
+        if let pending = task.pendingChanges {
+            result.files = pending.files.map {
+                TaskDiffFile(path: $0.path, status: $0.status, diff: $0.diff ?? "(no diff available)")
+            }
+            result.source = "sandbox change set · pending · \(URL(fileURLWithPath: pending.sourceDir).lastPathComponent)"
+            return result
+        }
+        // Fallback for direct (non-worktree) edits in a git project.
+        let project = TaskDetailScreen.projectDir(for: task, config: config)
+        if GitWorktreeManager.isGitRepo(project) {
+            let info = WorktreeInfo(repo: project, path: project, branch: "working tree", baseBranch: "", baseHead: "")
+            if let files = try? GitWorktreeManager.changedFiles(info) {
+                result.files = files.map { TaskDiffFile(path: $0.path, status: $0.status, diff: $0.diff) }
+                result.source = "git working tree · \(URL(fileURLWithPath: project).lastPathComponent)"
+                if !result.files.isEmpty { return result }
+            }
+        }
+        if result.source.isEmpty, !task.projectPath.isEmpty {
+            result.source = URL(fileURLWithPath: task.projectPath).lastPathComponent
+        }
+        return result
+    }
+}
+
+final class TaskDiffFileCard: NSView {
+    init(file: TaskDiffFile) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.cornerCurve = .continuous
+        layer?.backgroundColor = Theme.glass.cgColor
+        layer?.borderColor = Theme.border.withAlphaComponent(0.85).cgColor
+        layer?.borderWidth = 1
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.035
+        layer?.shadowRadius = 8
+        layer?.shadowOffset = CGSize(width: 0, height: -2)
+
+        let glyph: String
+        let color: NSColor
+        switch file.status {
+        case "added": glyph = "+"; color = Theme.success
+        case "deleted": glyph = "−"; color = Theme.danger
+        default: glyph = "~"; color = Theme.warning
+        }
+        let glyphLabel = makeLabel(glyph, font: Theme.font(12, .bold, mono: true), color: color)
+        glyphLabel.alignment = .center
+        let pathLabel = makeLabel(file.path, font: Theme.font(12, .medium, mono: true), color: Theme.text)
+        pathLabel.lineBreakMode = .byTruncatingMiddle
+        pathLabel.toolTip = file.path
+        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let lines = file.diff.components(separatedBy: "\n")
+        let adds = lines.filter { $0.hasPrefix("+") && !$0.hasPrefix("+++") }.count
+        let dels = lines.filter { $0.hasPrefix("-") && !$0.hasPrefix("---") }.count
+        var metaViews: [NSView] = [PillView(text: file.status, tint: color, background: color.withAlphaComponent(0.1), size: 10)]
+        if adds > 0 { metaViews.append(makeLabel("+\(adds)", font: Theme.font(10.5, .semibold, mono: true), color: Theme.success)) }
+        if dels > 0 { metaViews.append(makeLabel("-\(dels)", font: Theme.font(10.5, .semibold, mono: true), color: Theme.danger)) }
+        let header = makeHStack(spacing: 8, views: [glyphLabel, pathLabel, spacer()] + metaViews)
+        NSLayoutConstraint.activate([
+            glyphLabel.widthAnchor.constraint(equalToConstant: 14),
+        ])
+
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = true
+        scroll.backgroundColor = Theme.surfaceMuted
+        scroll.wantsLayer = true
+        scroll.layer?.cornerRadius = 9
+        scroll.layer?.cornerCurve = .continuous
+        scroll.layer?.borderColor = Theme.border.cgColor
+        scroll.layer?.borderWidth = 1
+        let textView = NSTextView()
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.textContainerInset = NSSize(width: 10, height: 8)
+        textView.font = Theme.font(11.2, .regular, mono: true)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = true
+        textView.textContainer?.widthTracksTextView = false
+        textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.autoresizingMask = []
+        let diffLines = Array(lines.prefix(800))
+        let attr = NSMutableAttributedString()
+        let mono = Theme.font(11.2, .regular, mono: true)
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 1.2
+        for line in diffLines {
+            var textColor = Theme.text
+            var bg: NSColor? = nil
+            if line.hasPrefix("+++") || line.hasPrefix("---") { textColor = Theme.textSecondary }
+            else if line.hasPrefix("+") { textColor = Theme.success; bg = Theme.success.withAlphaComponent(0.08) }
+            else if line.hasPrefix("-") { textColor = Theme.danger; bg = Theme.danger.withAlphaComponent(0.07) }
+            else if line.hasPrefix("@@") { textColor = Theme.accent; bg = Theme.accent.withAlphaComponent(0.06) }
+            var attrs: [NSAttributedString.Key: Any] = [.font: mono, .foregroundColor: textColor, .paragraphStyle: para]
+            if let bg { attrs[.backgroundColor] = bg }
+            attr.append(NSAttributedString(string: line + "\n", attributes: attrs))
+        }
+        if lines.count > diffLines.count {
+            attr.append(NSAttributedString(string: "… (diff truncated at 800 lines)\n",
+                                           attributes: [.font: mono, .foregroundColor: Theme.textMuted]))
+        }
+        textView.textStorage?.setAttributedString(attr)
+        scroll.documentView = textView
+        let maxLines = min(max(lines.count, 3), 28)
+        let h = CGFloat(maxLines) * 15.5 + 18
+
+        let stack = makeVStack(spacing: 9, views: [header, scroll])
+        stack.pin(to: self, insets: NSEdgeInsets(top: 10, left: 11, bottom: 11, right: 11))
+        header.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        scroll.heightAnchor.constraint(equalToConstant: min(max(h, 70), 470)).isActive = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
 }

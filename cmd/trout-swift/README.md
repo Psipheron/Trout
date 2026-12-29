@@ -482,7 +482,10 @@ timeline as they happen (reusing the expandable tool-card UI), while streamed
 SSE tokens/reasoning appear in a live output card; once a tool call is parsed,
 the live row settles into a running tool card with output/status and the next
 stream begins. Generated artifacts are filtered from the worktree review, and
-Apply/Discard show confirmation dialogs with change counts. The header health
+Apply/Discard show confirmation dialogs with change counts. Coding task detail
+has **Conversation / Changes** tabs: the Changes tab lists live file diffs from
+the task worktree (or sandbox change set / direct git working tree) with colored
+additions, deletions, and refresh/apply/discard controls. The header health
 pill shows Qwen/Laguna reachability and active/cc slots, with a popover for
 model, memory, DFlash acceptance, and prefix-cache telemetry.
 
@@ -509,7 +512,8 @@ used. The default native backend does not launch or require OpenCode.
   rendered in a dark, rounded card with a subtle header, traffic-light dots,
   path/title bar, focus ring, block cursor, ANSI colour palette, alternate
   screen and common cursor/addressing sequences. Scrollback is preserved.
-- Type normally; Enter/Backspace/Tab/Esc/arrows/Home/End/PageUp/PageDown,
+- Press Esc (or click Close / ⌘`) to leave the terminal overlay; Option-Esc sends a raw ESC byte to the PTY for editors/TUIs.
+- Type normally; Enter/Backspace/Tab/arrows/Home/End/PageUp/PageDown,
   Ctrl-C/Ctrl-D/Ctrl-L/etc. and ⌘C / ⌘V / ⌘K work; the terminal resizes the PTY
   when the window changes. Close with the header button or ⌘`.
 

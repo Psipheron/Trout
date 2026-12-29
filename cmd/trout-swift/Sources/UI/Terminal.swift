@@ -686,6 +686,7 @@ final class TerminalView: NSView {
     private var started = false
     private let cwd: String
     var onFocusChange: ((Bool) -> Void)?
+    var onEscape: (() -> Void)?
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -864,7 +865,11 @@ final class TerminalView: NSView {
         case 36, 76: send("\r"); return
         case 48: send("\t"); return
         case 51: send("\u{7F}"); return
-        case 53: send("\u{1B}"); return
+        case 53:
+            // Esc closes the Trout terminal overlay; Option-Esc still sends a
+            // raw ESC byte to the PTY for editors/TUIs that need it.
+            if mods.contains(.option) { send("\u{1B}") } else { onEscape?() }
+            return
         case 117: send("\u{1B}[3~"); return
         case 115: send("\u{1B}[H"); return
         case 119: send("\u{1B}[F"); return
@@ -1068,6 +1073,7 @@ final class TerminalOverlayView: NSView {
         let closeButton = TerminalPillButton(title: "Close", icon: "xmark") { [weak model] in
             model?.closeTerminal()
         }
+        closeButton.toolTip = "Close terminal (Esc)"
         let headerRow = makeHStack(spacing: 10, views: [dots, titleLabel, pathLabel, spacer(), clearButton, closeButton])
         headerRow.translatesAutoresizingMaskIntoConstraints = false
         header.addSubview(headerRow)
@@ -1081,6 +1087,7 @@ final class TerminalOverlayView: NSView {
             self?.card.layer?.borderColor = (focused ? Theme.accent.withAlphaComponent(0.75) : NSColor(hex: 0x2A3345)).cgColor
             self?.card.layer?.borderWidth = focused ? 1.3 : 1
         }
+        terminal.onEscape = { [weak model] in model?.closeTerminal() }
         terminal.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(terminal)
         NSLayoutConstraint.activate([
