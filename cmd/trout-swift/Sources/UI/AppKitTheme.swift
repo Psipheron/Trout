@@ -18,6 +18,12 @@ enum Theme {
     static let windowBg = NSColor(hex: 0xF6F7F9)
     static let surface = NSColor.white
     static let surfaceMuted = NSColor(hex: 0xFAFBFC)
+    static let glass = NSColor.white.withAlphaComponent(0.86)
+    static let glassStrong = NSColor.white.withAlphaComponent(0.94)
+    static let glassMuted = NSColor(hex: 0xFAFBFC, alpha: 0.76)
+    static let headerGlass = NSColor.white.withAlphaComponent(0.80)
+    static let footerGlass = NSColor.white.withAlphaComponent(0.82)
+    static let tabGlass = NSColor(hex: 0xFAFBFC, alpha: 0.64)
     static let hover = NSColor(hex: 0xF1F3F7)
     static let border = NSColor(hex: 0xE4E7ED)
     static let borderStrong = NSColor(hex: 0xD4D9E2)

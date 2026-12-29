@@ -33,7 +33,7 @@ final class TaskListScreen: NSView, RefreshableScreen, NSTextFieldDelegate {
         self.clearFilterButton = IconButtonView(symbol: "xmark.circle.fill", side: 26, tint: Theme.textFaint, help: "Clear filter")
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = Theme.windowBg.cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         searchField.delegate = self
         clearFilterButton.onClick = { [weak self] in
@@ -243,12 +243,12 @@ final class TaskRowView: NSView {
         wantsLayer = true
         layer?.cornerRadius = 13
         layer?.cornerCurve = .continuous
-        layer?.backgroundColor = (selected ? Theme.surfaceSelected : Theme.surface).cgColor
-        layer?.borderColor = (selected ? Theme.accent.withAlphaComponent(0.42) : Theme.border).cgColor
+        layer?.backgroundColor = (selected ? Theme.surfaceSelected.withAlphaComponent(0.92) : Theme.glass).cgColor
+        layer?.borderColor = (selected ? Theme.accent.withAlphaComponent(0.42) : Theme.border.withAlphaComponent(0.85)).cgColor
         layer?.borderWidth = selected ? 1.3 : 1
-        layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = selected ? 0.05 : 0.02
-        layer?.shadowRadius = 7
+        layer?.shadowColor = (selected ? Theme.accent : NSColor.black).cgColor
+        layer?.shadowOpacity = selected ? 0.11 : 0.035
+        layer?.shadowRadius = selected ? 10 : 8
         layer?.shadowOffset = CGSize(width: 0, height: -2)
 
         let content = NSStackView()
@@ -265,11 +265,7 @@ final class TaskRowView: NSView {
         ])
 
         if selected {
-            let bar = NSView()
-            bar.wantsLayer = true
-            bar.layer?.backgroundColor = Theme.accent.cgColor
-            bar.layer?.cornerRadius = 1.5
-            bar.translatesAutoresizingMaskIntoConstraints = false
+            let bar = GradientStripView(colors: [Theme.accent, Theme.accentMid, Theme.accentDeep], glow: Theme.accent)
             addSubview(bar)
             NSLayoutConstraint.activate([
                 bar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
@@ -444,12 +440,24 @@ final class TaskRowView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         hovering = true
-        if !selected { layer?.backgroundColor = Theme.hover.cgColor }
+        if !selected {
+            layer?.backgroundColor = Theme.glassStrong.cgColor
+            layer?.borderColor = Theme.accent.withAlphaComponent(0.24).cgColor
+            layer?.shadowColor = Theme.accent.cgColor
+            layer?.shadowOpacity = 0.09
+            layer?.shadowRadius = 11
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
         hovering = false
-        if !selected { layer?.backgroundColor = Theme.surface.cgColor }
+        if !selected {
+            layer?.backgroundColor = Theme.glass.cgColor
+            layer?.borderColor = Theme.border.withAlphaComponent(0.85).cgColor
+            layer?.shadowColor = NSColor.black.cgColor
+            layer?.shadowOpacity = 0.035
+            layer?.shadowRadius = 8
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -467,7 +475,7 @@ final class EmptyStateView: NSView {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
-        layer?.backgroundColor = Theme.surface.withAlphaComponent(0.85).cgColor
+        layer?.backgroundColor = Theme.glassStrong.cgColor
         layer?.cornerRadius = 18
         layer?.cornerCurve = .continuous
         layer?.borderColor = Theme.border.cgColor

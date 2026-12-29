@@ -11,6 +11,198 @@ extension Notification.Name {
     static let troutVoiceLevels = Notification.Name("trout.voice.levels")
 }
 
+// MARK: - Ambient background
+
+/// Very soft, GPU-composited aurora field that lives behind the entire window.
+/// It adds motion and color without touching contrast or legibility; reduce-motion
+/// users get the same palette as a static wash.
+final class AmbientBackgroundView: NSView {
+    private struct OrbSpec {
+        let color: NSColor
+        let center: CGPoint
+        let radius: CGFloat
+        let alpha: CGFloat
+        let dx: CGFloat
+        let dy: CGFloat
+        let duration: CFTimeInterval
+    }
+
+    private let base = CAGradientLayer()
+    private let sheen = CAGradientLayer()
+    private var orbs: [CAGradientLayer] = []
+    private var installed = false
+    private let specs: [OrbSpec] = [
+        OrbSpec(color: Theme.accent, center: CGPoint(x: 0.12, y: 0.14), radius: 0.82, alpha: 0.16,
+                dx: 72, dy: 46, duration: 27),
+        OrbSpec(color: Theme.accentMid, center: CGPoint(x: 0.90, y: 0.12), radius: 0.72, alpha: 0.14,
+                dx: -62, dy: 54, duration: 32),
+        OrbSpec(color: Theme.cyan, center: CGPoint(x: 0.78, y: 0.88), radius: 0.62, alpha: 0.12,
+                dx: -54, dy: -44, duration: 29),
+        OrbSpec(color: Theme.accentDeep, center: CGPoint(x: 0.18, y: 0.88), radius: 0.68, alpha: 0.11,
+                dx: 58, dy: -40, duration: 36),
+    ]
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.masksToBounds = true
+        layer?.backgroundColor = Theme.windowBg.cgColor
+
+        base.type = .axial
+        base.colors = [
+            NSColor(hex: 0xF8F7FE).cgColor,
+            NSColor(hex: 0xF3F8FF).cgColor,
+            NSColor(hex: 0xFBF5FF).cgColor,
+        ]
+        base.locations = [0, 0.52, 1]
+        base.startPoint = CGPoint(x: 0.08, y: 0)
+        base.endPoint = CGPoint(x: 0.92, y: 1)
+        layer?.addSublayer(base)
+
+        for spec in specs {
+            let orb = CAGradientLayer()
+            orb.type = .radial
+            orb.colors = [
+                spec.color.withAlphaComponent(spec.alpha).cgColor,
+                spec.color.withAlphaComponent(spec.alpha * 0.42).cgColor,
+                spec.color.withAlphaComponent(0).cgColor,
+            ]
+            orb.locations = [0, 0.48, 1]
+            orb.startPoint = CGPoint(x: 0.5, y: 0.5)
+            orb.endPoint = CGPoint(x: 1, y: 1)
+            layer?.addSublayer(orb)
+            orbs.append(orb)
+        }
+
+        sheen.type = .axial
+        sheen.colors = [
+            NSColor.white.withAlphaComponent(0).cgColor,
+            NSColor.white.withAlphaComponent(0.22).cgColor,
+            Theme.cyan.withAlphaComponent(0.08).cgColor,
+            NSColor.white.withAlphaComponent(0).cgColor,
+        ]
+        sheen.locations = [0, 0.34, 0.62, 1]
+        sheen.startPoint = CGPoint(x: 0, y: 0)
+        sheen.endPoint = CGPoint(x: 1, y: 0.42)
+        sheen.opacity = 0.65
+        layer?.addSublayer(sheen)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isOpaque: Bool { false }
+
+    override func layout() {
+        super.layout()
+        let b = bounds
+        guard b.width > 1, b.height > 1 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        base.frame = b
+        sheen.frame = CGRect(x: -b.width * 0.34, y: -b.height * 0.26,
+                             width: b.width * 1.7, height: b.height * 1.5)
+        let span = max(b.width, b.height)
+        for (i, orb) in orbs.enumerated() {
+            let spec = specs[i]
+            let side = span * spec.radius
+            orb.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+            orb.position = CGPoint(x: b.width * spec.center.x, y: b.height * spec.center.y)
+        }
+        CATransaction.commit()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { installAnimations() }
+    }
+
+    private func installAnimations() {
+        guard !installed else { return }
+        installed = true
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        for (i, orb) in orbs.enumerated() {
+            let spec = specs[i]
+            let tx = CABasicAnimation(keyPath: "transform.translation.x")
+            tx.fromValue = -spec.dx
+            tx.toValue = spec.dx
+            tx.duration = spec.duration
+            tx.autoreverses = true
+            tx.repeatCount = .infinity
+            tx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            tx.timeOffset = Double(i) * 6.7
+            orb.add(tx, forKey: "ambient.driftX")
+
+            let ty = CABasicAnimation(keyPath: "transform.translation.y")
+            ty.fromValue = -spec.dy
+            ty.toValue = spec.dy
+            ty.duration = spec.duration * 1.17
+            ty.autoreverses = true
+            ty.repeatCount = .infinity
+            ty.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            ty.timeOffset = Double(i) * 5.1
+            orb.add(ty, forKey: "ambient.driftY")
+
+            let scale = CABasicAnimation(keyPath: "transform.scale")
+            scale.fromValue = 0.88
+            scale.toValue = 1.12
+            scale.duration = spec.duration * 1.31
+            scale.autoreverses = true
+            scale.repeatCount = .infinity
+            scale.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            orb.add(scale, forKey: "ambient.pulse")
+
+            let opacity = CABasicAnimation(keyPath: "opacity")
+            opacity.fromValue = 0.72
+            opacity.toValue = 1.0
+            opacity.duration = spec.duration * 0.83
+            opacity.autoreverses = true
+            opacity.repeatCount = .infinity
+            opacity.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            orb.add(opacity, forKey: "ambient.breathe")
+        }
+        let sweep = CABasicAnimation(keyPath: "transform.translation.x")
+        sweep.fromValue = -bounds.width * 0.38
+        sweep.toValue = bounds.width * 0.38
+        sweep.duration = 34
+        sweep.autoreverses = true
+        sweep.repeatCount = .infinity
+        sweep.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        sheen.add(sweep, forKey: "ambient.sheen")
+    }
+}
+
+/// Hairline rule with a quiet plasma-tinted gradient instead of a flat grey border.
+final class AuroraRuleView: NSView {
+    private let gradient = CAGradientLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.isOpaque = false
+        gradient.colors = [
+            Theme.border.withAlphaComponent(0.0).cgColor,
+            Theme.border.withAlphaComponent(0.9).cgColor,
+            Theme.accent.withAlphaComponent(0.34).cgColor,
+            Theme.cyan.withAlphaComponent(0.26).cgColor,
+            Theme.accentDeep.withAlphaComponent(0.26).cgColor,
+            Theme.border.withAlphaComponent(0.0).cgColor,
+        ]
+        gradient.locations = [0, 0.16, 0.42, 0.62, 0.84, 1]
+        gradient.startPoint = CGPoint(x: 0, y: 0.5)
+        gradient.endPoint = CGPoint(x: 1, y: 0.5)
+        layer?.addSublayer(gradient)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        gradient.frame = bounds
+    }
+}
+
 // MARK: - Noise
 
 private func fade(_ t: Double) -> Double { t * t * t * (t * (t * 6 - 15) + 10) }

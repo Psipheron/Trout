@@ -27,6 +27,7 @@ final class ButtonView: NSView {
     private let iconSize: CGFloat
     private var hovering = false
     private var tracking: NSTrackingArea?
+    private let gradient = CAGradientLayer()
 
     init(title: String, icon: String? = nil, style: Style = .secondary, onClick: (() -> Void)? = nil) {
         self.title = title
@@ -86,6 +87,7 @@ final class ButtonView: NSView {
 
     override func layout() {
         super.layout()
+        gradient.frame = bounds
         let labelSize = labelTextSize(label)
         let iconW: CGFloat = iconView == nil ? 0 : iconSize + 5
         let totalW = iconW + labelSize.width
@@ -141,13 +143,27 @@ final class ButtonView: NSView {
         wantsLayer = true
         layer?.cornerRadius = 8
         layer?.cornerCurve = .continuous
-        layer?.backgroundColor = bg.cgColor
+        if style == .primary {
+            layer?.backgroundColor = NSColor.clear.cgColor
+            gradient.colors = [Theme.accent.cgColor, Theme.accentMid.cgColor, Theme.accentDeep.cgColor]
+            gradient.locations = [0, 0.55, 1]
+            gradient.startPoint = CGPoint(x: 0, y: 1)
+            gradient.endPoint = CGPoint(x: 1, y: 0)
+            gradient.cornerRadius = 8
+            gradient.cornerCurve = .continuous
+            if gradient.superlayer == nil {
+                layer?.insertSublayer(gradient, at: 0)
+            }
+        } else {
+            gradient.removeFromSuperlayer()
+            layer?.backgroundColor = bg.cgColor
+        }
         layer?.borderColor = border?.cgColor
         layer?.borderWidth = border == nil ? 0 : 1
         if style == .primary {
             layer?.shadowColor = Theme.accent.cgColor
-            layer?.shadowOpacity = 0.22
-            layer?.shadowRadius = 7
+            layer?.shadowOpacity = hovering ? 0.34 : 0.24
+            layer?.shadowRadius = hovering ? 10 : 7
             layer?.shadowOffset = CGSize(width: 0, height: -3)
         }
         if hovering && isEnabled {
@@ -307,8 +323,44 @@ final class PillView: NSView {
     }
 }
 
+final class GradientStripView: NSView {
+    private let gradient = CAGradientLayer()
+
+    init(colors: [NSColor], horizontal: Bool = false, glow: NSColor? = nil) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        gradient.colors = colors.map { $0.cgColor }
+        gradient.locations = colors.enumerated().map {
+            NSNumber(value: Double($0.offset) / Double(max(1, colors.count - 1)))
+        }
+        if horizontal {
+            gradient.startPoint = CGPoint(x: 0, y: 0.5)
+            gradient.endPoint = CGPoint(x: 1, y: 0.5)
+        } else {
+            gradient.startPoint = CGPoint(x: 0.5, y: 0)
+            gradient.endPoint = CGPoint(x: 0.5, y: 1)
+        }
+        layer?.addSublayer(gradient)
+        if let glow {
+            layer?.shadowColor = glow.cgColor
+            layer?.shadowOpacity = 0.55
+            layer?.shadowRadius = 6
+            layer?.shadowOffset = .zero
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        gradient.frame = bounds
+        gradient.cornerRadius = min(bounds.width, bounds.height) * 0.5
+    }
+}
+
 class CardView: NSView {
-    init(radius: CGFloat = 13, fill: NSColor = Theme.surface, border: NSColor? = Theme.border,
+    init(radius: CGFloat = 13, fill: NSColor = Theme.glass, border: NSColor? = Theme.border,
          shadow: Bool = true) {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -322,8 +374,8 @@ class CardView: NSView {
         }
         if shadow {
             layer?.shadowColor = NSColor.black.cgColor
-            layer?.shadowOpacity = 0.035
-            layer?.shadowRadius = 9
+            layer?.shadowOpacity = 0.05
+            layer?.shadowRadius = 11
             layer?.shadowOffset = CGSize(width: 0, height: -3)
         }
     }

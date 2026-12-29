@@ -27,7 +27,7 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         self.sendButton = ButtonView(title: "Send", icon: "paperplane.fill", style: .primary, onClick: nil)
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = Theme.windowBg.cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
 
         headerContainer.translatesAutoresizingMaskIntoConstraints = false
         addSubview(headerContainer)
@@ -61,9 +61,9 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         // Composer
         composerView.translatesAutoresizingMaskIntoConstraints = false
         composerView.wantsLayer = true
-        composerView.layer?.backgroundColor = Theme.surfaceMuted.cgColor
+        composerView.layer?.backgroundColor = Theme.glassMuted.cgColor
         addSubview(composerView)
-        let compLine = separatorLine()
+        let compLine = AuroraRuleView()
         composerView.addSubview(compLine)
         NSLayoutConstraint.activate([
             compLine.leadingAnchor.constraint(equalTo: composerView.leadingAnchor),
@@ -74,7 +74,7 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
 
         replyWell.translatesAutoresizingMaskIntoConstraints = false
         replyWell.wantsLayer = true
-        replyWell.layer?.backgroundColor = Theme.surface.cgColor
+        replyWell.layer?.backgroundColor = Theme.glassStrong.cgColor
         replyWell.layer?.cornerRadius = 10
         replyWell.layer?.cornerCurve = .continuous
         replyWell.layer?.borderColor = Theme.border.cgColor

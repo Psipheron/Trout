@@ -26,7 +26,7 @@ final class ConductorScreen: NSView, RefreshableScreen, NSTextFieldDelegate {
         partialLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = Theme.windowBg.cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
 
         headerContainer.translatesAutoresizingMaskIntoConstraints = false
         addSubview(headerContainer)
@@ -77,7 +77,7 @@ final class ConductorScreen: NSView, RefreshableScreen, NSTextFieldDelegate {
         // Composer
         composerWell.translatesAutoresizingMaskIntoConstraints = false
         composerWell.wantsLayer = true
-        composerWell.layer?.backgroundColor = Theme.surface.cgColor
+        composerWell.layer?.backgroundColor = Theme.glassStrong.cgColor
         composerWell.layer?.cornerRadius = 11
         composerWell.layer?.cornerCurve = .continuous
         composerWell.layer?.borderColor = Theme.border.cgColor
@@ -327,7 +327,7 @@ final class ConductorScreen: NSView, RefreshableScreen, NSTextFieldDelegate {
     }
 
     private func makeWelcomeCard() -> NSView {
-        let card = CardView(radius: 16, fill: Theme.surface.withAlphaComponent(0.8), border: Theme.border, shadow: true)
+        let card = CardView(radius: 16, fill: Theme.glassStrong, border: Theme.border, shadow: true)
         let plasma = RadialPlasmaView(seedString: "conductor-welcome", size: 86)
         let title = makeLabel("Talk to Trout", font: Theme.font(17, .semibold), color: Theme.text, alignment: .center)
         let msg = makeLabel("Ask about your tasks, create one, check what an agent is doing, or approve a set of changes — by voice or text.",
@@ -410,7 +410,7 @@ final class ConductorScreen: NSView, RefreshableScreen, NSTextFieldDelegate {
             avatarIcon.heightAnchor.constraint(equalToConstant: 14),
         ])
 
-        let card = CardView(radius: 14, fill: Theme.surface, border: Theme.border, shadow: true)
+        let card = CardView(radius: 14, fill: Theme.glass, border: Theme.border, shadow: true)
         let name = makeLabel("Trout", font: Theme.font(11.5, .semibold), color: Theme.accentDeep)
         var nameViews: [NSView] = [name]
         if !entry.via.isEmpty {

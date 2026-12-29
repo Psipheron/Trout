@@ -6,6 +6,7 @@ import QuartzCore
 
 final class RootView: NSView {
     let model: AppModel
+    private let ambient = AmbientBackgroundView()
     private let headerBar = HeaderBarView()
     private let tabBar = TabBarView()
     private let footerBar = FooterBarView()
@@ -39,8 +40,11 @@ final class RootView: NSView {
         wantsLayer = true
         layer?.backgroundColor = Theme.windowBg.cgColor
 
+        ambient.translatesAutoresizingMaskIntoConstraints = true
+        addSubview(ambient, positioned: .below, relativeTo: nil)
+
         contentContainer.wantsLayer = true
-        contentContainer.layer?.backgroundColor = Theme.windowBg.cgColor
+        contentContainer.layer?.backgroundColor = NSColor.clear.cgColor
 
         for v in [contentContainer, headerBar, tabBar, footerBar, bandDock, toastView] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = true
@@ -78,6 +82,7 @@ final class RootView: NSView {
     override func layout() {
         super.layout()
         let b = bounds
+        ambient.frame = b
         let headerH: CGFloat = 50
         let tabsH: CGFloat = 46
         let bottomH: CGFloat = bandVisible ? 124 : 34
@@ -335,6 +340,22 @@ final class BrandMarkView: NSView {
         layer?.shadowOpacity = 0.28
         layer?.shadowRadius = 5
         layer?.shadowOffset = CGSize(width: 0, height: -2)
+        let shift = CABasicAnimation(keyPath: "colors")
+        shift.fromValue = [Theme.accent.cgColor, Theme.accentDeep.cgColor]
+        shift.toValue = [Theme.accentMid.cgColor, Theme.accent.cgColor]
+        shift.duration = 9
+        shift.autoreverses = true
+        shift.repeatCount = .infinity
+        shift.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        gradient.add(shift, forKey: "brand.shift")
+        let halo = CABasicAnimation(keyPath: "shadowOpacity")
+        halo.fromValue = 0.22
+        halo.toValue = 0.42
+        halo.duration = 4.5
+        halo.autoreverses = true
+        halo.repeatCount = .infinity
+        halo.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        layer?.add(halo, forKey: "brand.halo")
         addSubview(icon)
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: 26),
@@ -386,6 +407,18 @@ final class RunToggleView: NSView {
         if sig == signature { return }
         signature = sig
         dot.layer?.backgroundColor = (enabled ? Theme.success : Theme.textFaint).cgColor
+        if enabled {
+            let pulse = CABasicAnimation(keyPath: "opacity")
+            pulse.fromValue = 0.55
+            pulse.toValue = 1.0
+            pulse.duration = 2.1
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            dot.layer?.add(pulse, forKey: "run.pulse")
+        } else {
+            dot.layer?.removeAnimation(forKey: "run.pulse")
+        }
         label.stringValue = enabled ? "Agents auto-run" : "Agents paused"
         label.textColor = enabled ? Theme.success : Theme.textSecondary
         modeLabel.stringValue = mode
@@ -438,8 +471,9 @@ final class HeaderBarView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = Theme.surface.cgColor
-        let line = separatorLine()
+        layer?.backgroundColor = Theme.headerGlass.cgColor
+        layer?.isOpaque = false
+        let line = AuroraRuleView()
         addSubview(line)
         NSLayoutConstraint.activate([
             line.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -462,7 +496,7 @@ final class HeaderBarView: NSView {
         guard sig != signature else { return }
         signature = sig
         clearSubviews(self)
-        let line = separatorLine()
+        let line = AuroraRuleView()
         addSubview(line)
         NSLayoutConstraint.activate([
             line.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -545,14 +579,14 @@ final class TabItemView: NSView {
         countLabel.lineBreakMode = .byClipping
         layer?.cornerCurve = .continuous
         layer?.cornerRadius = 9
-        layer?.backgroundColor = (selected ? Theme.surface : .clear).cgColor
+        layer?.backgroundColor = (selected ? Theme.glassStrong : .clear).cgColor
         layer?.borderWidth = selected ? 1 : 0
-        layer?.borderColor = selected ? Theme.border.cgColor : nil
+        layer?.borderColor = selected ? Theme.accent.withAlphaComponent(0.18).cgColor : nil
         if selected {
-            layer?.shadowColor = NSColor.black.cgColor
-            layer?.shadowOpacity = 0.05
-            layer?.shadowRadius = 4
-            layer?.shadowOffset = CGSize(width: 0, height: -1)
+            layer?.shadowColor = Theme.accent.cgColor
+            layer?.shadowOpacity = 0.12
+            layer?.shadowRadius = 7
+            layer?.shadowOffset = CGSize(width: 0, height: -2)
         }
         addSubview(indexLabel)
         addSubview(iconView)
@@ -627,7 +661,7 @@ final class TabItemView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         hovering = true
-        if !selected { layer?.backgroundColor = Theme.hover.withAlphaComponent(0.9).cgColor }
+        if !selected { layer?.backgroundColor = Theme.glass.withAlphaComponent(0.78).cgColor }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -649,7 +683,8 @@ final class TabBarView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = Theme.surfaceMuted.cgColor
+        layer?.backgroundColor = Theme.tabGlass.cgColor
+        layer?.isOpaque = false
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -661,7 +696,7 @@ final class TabBarView: NSView {
         guard sig != signature else { return }
         signature = sig
         clearSubviews(self)
-        let line = separatorLine()
+        let line = AuroraRuleView()
         addSubview(line)
         NSLayoutConstraint.activate([
             line.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -702,8 +737,9 @@ final class FooterBarView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = Theme.surface.cgColor
-        let line = separatorLine()
+        layer?.backgroundColor = Theme.footerGlass.cgColor
+        layer?.isOpaque = false
+        let line = AuroraRuleView()
         addSubview(line)
         NSLayoutConstraint.activate([
             line.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -721,7 +757,7 @@ final class FooterBarView: NSView {
         guard sig != signature else { return }
         signature = sig
         clearSubviews(self)
-        let line = separatorLine()
+        let line = AuroraRuleView()
         addSubview(line)
         NSLayoutConstraint.activate([
             line.leadingAnchor.constraint(equalTo: leadingAnchor),
