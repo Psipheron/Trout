@@ -228,6 +228,14 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
             topViews.append(ButtonView(title: "Approve", icon: "checkmark", style: .soft) { [weak self] in self?.model.approveChanges(taskID: task.id) })
         }
         if task.isCodingTask {
+            let showChanges = selectedDetailTab == 1
+            let toggle = ButtonView(title: showChanges ? "Conversation" : "Changes",
+                                    icon: showChanges ? "text.bubble" : "doc.text.magnifyingglass",
+                                    style: .ghost) { [weak self] in
+                self?.selectDetailTab(showChanges ? 0 : 1)
+            }
+            toggle.toolTip = showChanges ? "Back to the conversation timeline" : "Show files changed in the worktree / sandbox"
+            topViews.append(toggle)
             let project = Self.projectDir(for: task, config: model.config)
             let dir = task.worktreePath.isEmpty ? project : task.worktreePath
             let name = URL(fileURLWithPath: project).lastPathComponent + (task.worktreePath.isEmpty ? "" : " · worktree")
@@ -300,23 +308,6 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         meta.addArrangedSubview(spacer())
         meta.addArrangedSubview(makeLabel("created \(TextUtil.relativeTime(task.createdAt))", font: Theme.font(11.5), color: Theme.textFaint))
         headerViews.append(meta)
-
-        if task.isCodingTask {
-            let segmented = NSSegmentedControl(labels: ["Conversation", "Changes"],
-                                               trackingMode: .selectOne,
-                                               target: self,
-                                               action: #selector(detailTabChanged(_:)))
-            segmented.segmentStyle = .rounded
-            segmented.controlSize = .regular
-            segmented.selectedSegment = selectedDetailTab
-            segmented.translatesAutoresizingMaskIntoConstraints = false
-            let tabRow = makeHStack(spacing: 8, views: [
-                segmented,
-                makeLabel(selectedDetailTab == 0 ? "Timeline, comments, and live agent output" : "Files changed in the task worktree / sandbox",
-                          font: Theme.font(11), color: Theme.textMuted),
-            ])
-            headerViews.append(tabRow)
-        }
 
         if !task.worktreePath.isEmpty {
             headerViews.append(makeWorktreeBanner(task: task))
@@ -497,15 +488,17 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         }
     }
 
-    @objc private func detailTabChanged(_ sender: NSSegmentedControl) {
-        selectDetailTab(sender.selectedSegment)
+    private func reloadDetail() {
+        lastTaskSig = ""
+        refresh()
     }
 
     private func selectDetailTab(_ index: Int) {
         let next = index == 1 ? 1 : 0
         guard next != selectedDetailTab else { return }
         selectedDetailTab = next
-        refresh()
+        reloadDetail()
+        guard next == 1 else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.scrollView.contentView.scroll(to: .zero)
@@ -524,7 +517,7 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
                 ? "Run the coding agent to create changes in its worktree or sandbox."
                 : "\(loaded.source) has no changed files yet.",
                 font: Theme.font(12), color: Theme.textMuted, lines: 3, alignment: .center)
-            let refreshButton = ButtonView(title: "Refresh", icon: "arrow.clockwise", style: .soft) { [weak self] in self?.refresh() }
+            let refreshButton = ButtonView(title: "Refresh", icon: "arrow.clockwise", style: .soft) { [weak self] in self?.reloadDetail() }
             let stack = makeVStack(spacing: 10, alignment: .centerX, views: [icon, title, msg, refreshButton])
             stack.pin(to: card, insets: NSEdgeInsets(top: 30, left: 20, bottom: 30, right: 20))
             threadStack.addArrangedSubview(card)
@@ -540,7 +533,7 @@ final class TaskDetailScreen: NSView, RefreshableScreen, NSTextViewDelegate {
         let titleCol = makeVStack(spacing: 2, views: [title, subtitle])
         titleCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         var actions: [NSView] = [
-            ButtonView(title: "Refresh", icon: "arrow.clockwise", style: .ghost) { [weak self] in self?.refresh() },
+            ButtonView(title: "Refresh", icon: "arrow.clockwise", style: .ghost) { [weak self] in self?.reloadDetail() },
         ]
         if loaded.hasWorktree {
             actions.append(ButtonView(title: "Open full diff", icon: "arrow.up.left.and.arrow.down.right", style: .secondary) { [weak self, weak model] in
