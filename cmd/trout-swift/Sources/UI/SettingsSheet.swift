@@ -38,7 +38,7 @@ final class SettingsContentView: FlippedView {
     let codingContextField = makeTextField(placeholder: "22000", font: Theme.font(11.5, mono: true))
     let opencodeBinaryField = makeTextField(placeholder: "auto-detect (opencode on PATH)", font: Theme.font(11.5, mono: true))
     let opencodeModelField = makeTextField(placeholder: "opencode default (e.g. ollama-cloud/deepseek-v4.1-flash)", font: Theme.font(11.5, mono: true))
-    let piBinaryField = makeTextField(placeholder: "auto-detect (pi on PATH)", font: Theme.font(11.5, mono: true))
+    let piBinaryField = makeTextField(placeholder: "auto-detect (PATH / login shell)", font: Theme.font(11.5, mono: true))
     let piModelField = makeTextField(placeholder: "Pi default (e.g. provider/model:high)", font: Theme.font(11.5, mono: true))
     let piArgsField = makeTextField(placeholder: "optional extra flags, e.g. -e ./extension.ts", font: Theme.font(11.5, mono: true))
     let worktreeEnabled = NSButton(checkboxWithTitle: "Sandbox coding in a git worktree (with MXC when available)", target: nil, action: nil)

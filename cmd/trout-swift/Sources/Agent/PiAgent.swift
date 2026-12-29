@@ -87,14 +87,81 @@ enum PiRunner {
         if !trimmed.isEmpty, let found = check(trimmed) { return found }
         if let env = ProcessInfo.processInfo.environment["TROUT_PI_BIN"]?.trimmingCharacters(in: .whitespaces),
            !env.isEmpty, let found = check(env) { return found }
-        for candidate in ["/opt/homebrew/bin/pi", "/usr/local/bin/pi", "~/.local/bin/pi",
-                          "~/.npm-global/bin/pi", "~/bin/pi"] {
+
+        let home = fm.homeDirectoryForCurrentUser.path
+        let direct = [
+            "/opt/homebrew/bin/pi", "/usr/local/bin/pi", "/usr/bin/pi",
+            home + "/.local/bin/pi", home + "/.npm-global/bin/pi", home + "/.npm/bin/pi",
+            home + "/.volta/bin/pi", home + "/.bun/bin/pi", home + "/bin/pi",
+            home + "/Library/pnpm/pi", home + "/.local/share/pnpm/pi",
+            home + "/.nix-profile/bin/pi", "/run/current-system/sw/bin/pi",
+        ]
+        for candidate in direct {
             if let found = check(candidate) { return found }
         }
+
+        // Node version managers install npm-global binaries under versioned
+        // directories that are usually only on an interactive shell's PATH.
+        let versionRoots: [(root: String, suffix: String)] = [
+            (home + "/.nvm/versions/node", "bin/pi"),
+            (home + "/.fnm/node-versions", "installation/bin/pi"),
+            (home + "/Library/Application Support/fnm/node-versions", "installation/bin/pi"),
+            (home + "/.local/share/mise/installs/node", "bin/pi"),
+            (home + "/.asdf/installs/nodejs", "bin/pi"),
+            (home + "/.local/share/asdf/installs/nodejs", "bin/pi"),
+        ]
+        for (root, suffix) in versionRoots {
+            if let entries = try? fm.contentsOfDirectory(atPath: root) {
+                for entry in entries.sorted(by: >) {
+                    if let found = check(root + "/" + entry + "/" + suffix) { return found }
+                }
+            }
+        }
+
         let pathEnv = ProcessInfo.processInfo.environment["PATH"] ?? ""
         for dir in pathEnv.split(separator: ":") {
             let candidate = String(dir) + "/pi"
-            if fm.isExecutableFile(atPath: candidate) { return candidate }
+            if let found = check(candidate) { return found }
+        }
+
+        // GUI apps launched from Finder get a minimal PATH. Ask the user's
+        // login/interactive shell (which loads nvm, volta, mise, etc.) where
+        // `pi` lives, mirroring `which pi`.
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            if let found = lookupInShell(shell) { return found }
+        }
+        return nil
+    }
+
+    private static func lookupInShell(_ shell: String) -> String? {
+        guard FileManager.default.isExecutableFile(atPath: shell) else { return nil }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: shell)
+        proc.arguments = ["-ilc", "command -v pi"]
+        var env = ProcessInfo.processInfo.environment
+        env["TERM"] = "dumb"
+        env["DISABLE_AUTO_UPDATE"] = "true"
+        proc.environment = env
+        let out = Pipe()
+        proc.standardOutput = out
+        proc.standardError = FileHandle.nullDevice
+        proc.standardInput = FileHandle.nullDevice
+        do { try proc.run() } catch { return nil }
+        let deadline = Date().addingTimeInterval(2.5)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            return nil
+        }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        let text = String(decoding: data, as: UTF8.self)
+        let fm = FileManager.default
+        for raw in text.split(separator: "\n").reversed() {
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasSuffix("/pi"), line.hasPrefix("/") else { continue }
+            if fm.isExecutableFile(atPath: line) { return line }
         }
         return nil
     }
