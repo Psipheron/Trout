@@ -347,7 +347,9 @@ final class AppModel: ObservableObject {
     /// Stop a running task. For OpenCode tasks this terminates the CLI process
     /// (and its child server), which aborts the in-flight model turn.
     func stopTask(_ taskID: String) {
-        let killed = OpenCodeRunner.cancel(taskID: taskID)
+        let killedOpenCode = OpenCodeRunner.cancel(taskID: taskID)
+        let killedNative = NativeCodingRunner.cancel(taskID: taskID)
+        let killed = killedOpenCode || killedNative
         if killed {
             TaskStore.setActivity(taskID, "Stopping OpenCode…")
         }

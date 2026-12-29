@@ -28,6 +28,10 @@ final class SettingsContentView: FlippedView {
     let hotkeyField = makeTextField(placeholder: "f8", font: Theme.font(12, mono: true))
     let voiceBinaryField = makeTextField(placeholder: "auto-detect", font: Theme.font(11.5, mono: true))
     let voiceSocketField = makeTextField(placeholder: "~/.task-agent/voice.sock", font: Theme.font(11.5, mono: true))
+    let codingBackendPopup = NSPopUpButton()
+    let codingModelField = makeTextField(placeholder: "Laguna-XS-2.1-4bit", font: Theme.font(11.5, mono: true))
+    let codingURLField = makeTextField(placeholder: "http://127.0.0.1:8083/v1", font: Theme.font(11.5, mono: true))
+    let codingKeyField = makeTextField(placeholder: "inferrax", font: Theme.font(11.5, mono: true))
     let opencodeBinaryField = makeTextField(placeholder: "auto-detect (opencode on PATH)", font: Theme.font(11.5, mono: true))
     let opencodeModelField = makeTextField(placeholder: "opencode default (e.g. ollama-cloud/deepseek-v4.1-flash)", font: Theme.font(11.5, mono: true))
     let worktreeEnabled = NSButton(checkboxWithTitle: "Sandbox coding in a git worktree (with MXC when available)", target: nil, action: nil)
@@ -86,6 +90,12 @@ final class SettingsContentView: FlippedView {
         hotkeyField.stringValue = cfg.voiceHotkey
         voiceBinaryField.stringValue = cfg.voiceBinary
         voiceSocketField.stringValue = cfg.voiceSocket
+        codingBackendPopup.addItems(withTitles: ["Native (Swift)", "OpenCode CLI"])
+        codingBackendPopup.font = Theme.font(12.5)
+        codingBackendPopup.selectItem(at: cfg.codingBackend == "opencode" ? 1 : 0)
+        codingModelField.stringValue = cfg.codingModel
+        codingURLField.stringValue = cfg.codingURL
+        codingKeyField.stringValue = cfg.codingAPIKey
         opencodeBinaryField.stringValue = cfg.opencodeBinary
         opencodeModelField.stringValue = cfg.opencodeModel
         worktreeEnabled.state = cfg.worktreeEnabled ? .on : .off
@@ -285,10 +295,14 @@ final class SettingsContentView: FlippedView {
     }
 
     private func codingCard() -> NSView {
-        card("Coding agent · OpenCode + worktree", "Coding tasks run through the local opencode CLI with its own session context. With worktrees enabled, a git worktree is created per task and opencode runs inside MXC with writes confined to the worktree (plus git metadata/opencode state). Changes are reviewed, applied, or discarded from the task header.", rows: [
+        card("Coding agent · native Swift backend + worktree", "The native backend runs a single built-in agent in Swift with glob, ripgrep/grep, ranged read, exact edit, write, and bounded shell tools — no Node or background daemon. With worktrees enabled, a git worktree is created per task and changes are reviewed, applied, or discarded from the task header. OpenCode CLI remains selectable as a fallback.", rows: [
+            row("Backend", codingBackendPopup),
+            row("Native model", well(codingModelField)),
+            row("Native URL", well(codingURLField)),
+            row("Native API key", well(codingKeyField)),
             row("Worktree sandbox", worktreeEnabled),
             row("opencode binary", well(opencodeBinaryField)),
-            row("Model override", well(opencodeModelField)),
+            row("OpenCode model", well(opencodeModelField)),
             row("MXC binary", well(mxcBinaryField)),
         ])
     }
@@ -333,6 +347,13 @@ final class SettingsContentView: FlippedView {
         new.voiceHotkey = hk.isEmpty ? defaultDictationHotkey : hk
         new.voiceBinary = voiceBinaryField.stringValue.trimmingCharacters(in: .whitespaces)
         new.voiceSocket = voiceSocketField.stringValue.trimmingCharacters(in: .whitespaces)
+        new.codingBackend = codingBackendPopup.indexOfSelectedItem == 1 ? "opencode" : "native"
+        new.codingModel = codingModelField.stringValue.trimmingCharacters(in: .whitespaces)
+        if new.codingModel.isEmpty { new.codingModel = "Laguna-XS-2.1-4bit" }
+        new.codingURL = codingURLField.stringValue.trimmingCharacters(in: .whitespaces)
+        if new.codingURL.isEmpty { new.codingURL = "http://127.0.0.1:8083/v1" }
+        new.codingAPIKey = codingKeyField.stringValue.trimmingCharacters(in: .whitespaces)
+        if new.codingAPIKey.isEmpty { new.codingAPIKey = "inferrax" }
         new.opencodeBinary = opencodeBinaryField.stringValue.trimmingCharacters(in: .whitespaces)
         new.opencodeModel = opencodeModelField.stringValue.trimmingCharacters(in: .whitespaces)
         new.worktreeEnabled = worktreeEnabled.state == .on

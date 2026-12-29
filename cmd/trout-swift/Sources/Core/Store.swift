@@ -193,6 +193,13 @@ enum TaskStore {
         }
     }
 
+    static func clearOpenCode(_ id: String) {
+        mutate { store in
+            guard let i = store.tasks.firstIndex(where: { $0.id == id }) else { return }
+            store.tasks[i].opencodeSession = ""
+        }
+    }
+
     static func setWorktree(_ id: String, repo: String, path: String, branch: String,
                             baseBranch: String, baseHead: String) {
         mutate { store in

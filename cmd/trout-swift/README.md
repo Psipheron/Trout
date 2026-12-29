@@ -450,38 +450,38 @@ All installed harnesses are configured to recognize and use Inferrax:
 
 ## Integrations
 
-### OpenCode coding agent (replaces smelt)
+### Native coding agent (OpenCode optional fallback)
 
-Coding tasks are delegated to the locally installed [`opencode`](https://opencode.ai)
-CLI instead of smelt:
+Coding tasks now run through Trout's **native Swift coding backend** by default.
+It is a single in-process agent with no Node runtime, no background daemon, and
+no subagents. It talks to the local coding model directly through the OpenAI
+compatible API (`coding_model` defaults to `Laguna-XS-2.1-4bit` on
+`http://127.0.0.1:8083/v1`; configure `coding_backend`, `coding_model`,
+`coding_url`, `coding_api_key` in `config.json` or
+**Settings → Coding agent**).
 
-```bash
-opencode run --format json --auto --session ses_trout_<taskid> \
-  --title "<task title>" [--model <opencode_model>] "<prompt>"
-```
+Built-in tools:
 
-- The command runs in the task's project directory. The session id is stable
-  per task (`ses_trout_<taskid>`), so replies and conductor instructions
-  continue the same OpenCode session.
-- Its JSON event stream (`text`, `tool_use`, `error`, `step_*`) is translated
-  into a native, opencode-inspired timeline in the task detail view:
-  - accent user-prompt bubbles,
-  - rendered assistant markdown/code,
-  - colour-coded expandable tool cards (`read`, `write`, `edit`, `bash`/`shell`,
-    `grep`, `glob`, `webfetch`, `todo`, …) with input, output, status and diffs,
-  - shell tool cards expand into a dark rounded mini-terminal showing the
-    command and output,
-  - a live "OpenCode is working" row with the radial plasma orb and current
-    activity while a turn is running.
-- The timeline is persisted at `~/.task-agent/opencode/<task>.json` so it
-  survives app restarts. A concise agent comment is still written to
-  `tasks.json` for unread badges, notifications, and Go-build compatibility.
-- Configure the binary and optional model override under
-  **Settings → Coding agent · OpenCode** (`opencode_binary`, `opencode_model`
-  in `config.json`). Binary lookup checks that field, `TROUT_OPENCODE_BIN`,
-  Homebrew/local paths, and `PATH`.
-- If `opencode` is not installed, Trout falls back to its built-in Swift
-  sandbox agent for coding tasks.
+- `glob` — recursive glob search (`**`, `*`, `?`, `[..]`, `{a,b}`), newest first
+- `grep` — regex content search using native `/opt/homebrew/bin/rg` when present
+  with a pure Swift fallback
+- `read_file` — numbered line ranges with output caps
+- `edit_file` — exact string replacement with ambiguity protection
+- `write_file` — atomic whole-file writes
+- `list_files` — bounded directory listing
+- `run_command` — bounded shell execution (default 120 s, max 300 s, output caps)
+
+Tool execution is confined to the task's project/worktree root; symlinks and
+sensitive paths (`.ssh`, `.aws`, `.env`, secrets, task-agent data) are blocked.
+Generated cache artifacts (`__pycache__`, `.pyc`, `.pytest_cache`, etc.) are
+excluded from worktree review. Stop (task header or conductor) cancels the
+active command/agent loop and leaves the task in `todo`.
+
+OpenCode CLI support is still available as a fallback: set
+`coding_backend` to `"opencode"` under **Settings → Coding agent** and configure
+`opencode_binary` / `opencode_model`. In that mode the existing OpenCode JSON
+timeline (`~/.task-agent/opencode/<task>.json`) and MXC worktree sandbox are
+used. The default native backend does not launch or require OpenCode.
 
 ### Integrated terminal
 

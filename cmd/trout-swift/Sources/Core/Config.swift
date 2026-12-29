@@ -229,6 +229,11 @@ struct Config: Codable, Equatable {
 
     var opencodeBinary: String = ""
     var opencodeModel: String = ""
+    var codingBackend: String = "native"
+    var codingModel: String = "Laguna-XS-2.1-4bit"
+    var codingURL: String = "http://127.0.0.1:8083/v1"
+    var codingAPIKey: String = "inferrax"
+    var codingReasoningEffort: String = "low"
     var worktreeEnabled: Bool = true
     var mxcBinary: String = ""
 
@@ -269,6 +274,11 @@ struct Config: Codable, Equatable {
         case voiceHotkey = "voice_hotkey"
         case opencodeBinary = "opencode_binary"
         case opencodeModel = "opencode_model"
+        case codingBackend = "coding_backend"
+        case codingModel = "coding_model"
+        case codingURL = "coding_url"
+        case codingAPIKey = "coding_api_key"
+        case codingReasoningEffort = "coding_reasoning_effort"
         case worktreeEnabled = "worktree_enabled"
         case mxcBinary = "mxc_binary"
         case escalationEnabled = "escalation_enabled"
@@ -325,6 +335,14 @@ struct Config: Codable, Equatable {
         voiceHotkey = hotkey.isEmpty ? defaultDictationHotkey : hotkey
         opencodeBinary = c.decodeString(.opencodeBinary)
         opencodeModel = c.decodeString(.opencodeModel)
+        let backend = (try? c.decodeIfPresent(String.self, forKey: .codingBackend)) ?? d.codingBackend
+        codingBackend = backend.lowercased() == "opencode" ? "opencode" : "native"
+        codingModel = (try? c.decodeIfPresent(String.self, forKey: .codingModel)) ?? d.codingModel
+        if codingModel.trimmingCharacters(in: .whitespaces).isEmpty { codingModel = d.codingModel }
+        codingURL = (try? c.decodeIfPresent(String.self, forKey: .codingURL)) ?? d.codingURL
+        if codingURL.trimmingCharacters(in: .whitespaces).isEmpty { codingURL = d.codingURL }
+        codingAPIKey = (try? c.decodeIfPresent(String.self, forKey: .codingAPIKey)) ?? d.codingAPIKey
+        codingReasoningEffort = (try? c.decodeIfPresent(String.self, forKey: .codingReasoningEffort)) ?? d.codingReasoningEffort
         worktreeEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .worktreeEnabled)) ?? true
         mxcBinary = c.decodeString(.mxcBinary)
         escalationEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .escalationEnabled)) ?? d.escalationEnabled

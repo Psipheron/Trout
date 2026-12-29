@@ -183,12 +183,19 @@ enum GitWorktreeManager {
         defer { _ = runGit(["-C", info.path, "reset", "-q"]) }
         let names = runGit(["-C", info.path, "-c", "core.quotepath=false", "diff", "--cached", "--no-renames", "--name-status"])
         guard names.status == 0 else { throw WorktreeError(message: "git diff failed: \(names.output)") }
+        let generatedNames: Set<String> = [
+            ".DS_Store", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+            ".task-agent-cache", "DerivedData",
+        ]
         var files: [WorktreeChangedFile] = []
         for line in names.output.components(separatedBy: "\n") {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             guard !trimmed.isEmpty else { continue }
             let parts = trimmed.split(separator: "\t", maxSplits: 1).map(String.init)
             guard parts.count == 2 else { continue }
+            let changedPath = parts[1]
+            let comps = Set(changedPath.split(separator: "/").map(String.init))
+            if !comps.isDisjoint(with: generatedNames) || changedPath.hasSuffix(".pyc") { continue }
             let code = parts[0].prefix(1)
             let status: String
             switch code {
@@ -199,7 +206,7 @@ enum GitWorktreeManager {
             let diff = runGit(["-C", info.path, "diff", "--cached", "--no-color", "--no-renames", "--", parts[1]])
             var diffText = diff.output
             if diffText.count > 30000 { diffText = String(diffText.prefix(30000)) + "\n… (diff truncated)" }
-            files.append(WorktreeChangedFile(path: parts[1], status: status, diff: diffText))
+            files.append(WorktreeChangedFile(path: changedPath, status: status, diff: diffText))
         }
         files.sort { $0.path < $1.path }
         return files

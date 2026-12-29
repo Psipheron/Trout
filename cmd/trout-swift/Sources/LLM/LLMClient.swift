@@ -124,7 +124,8 @@ final class LLMClient {
         dispatch: @escaping (String, [String: Any]) async throws -> String,
         onTool: (@Sendable (String) -> Void)? = nil,
         jsonMode: Bool = false,
-        reasoningEffort: String? = nil
+        reasoningEffort: String? = nil,
+        shouldStop: (@Sendable () -> Bool)? = nil
     ) async throws -> String {
         if config.provider != "local" && config.apiKey.isEmpty {
             throw LLMError.missingKey(config.provider)
@@ -132,11 +133,11 @@ final class LLMClient {
         var tracker: [String: Int] = [:]
         if config.provider == "claude" {
             return try await runClaudeLoop(config: config, system: system, messages: messages, tools: tools,
-                                           dispatch: dispatch, onTool: onTool, tracker: &tracker)
+                                           dispatch: dispatch, onTool: onTool, tracker: &tracker, shouldStop: shouldStop)
         } else {
             return try await runOpenAILoop(config: config, system: system, messages: messages, tools: tools,
                                            dispatch: dispatch, onTool: onTool, tracker: &tracker,
-                                           jsonMode: jsonMode, reasoningEffort: reasoningEffort)
+                                           jsonMode: jsonMode, reasoningEffort: reasoningEffort, shouldStop: shouldStop)
         }
     }
 
@@ -144,10 +145,12 @@ final class LLMClient {
         config: Config, system: String, messages: [LLMMessage], tools: [ToolSpec],
         dispatch: @escaping (String, [String: Any]) async throws -> String,
         onTool: (@Sendable (String) -> Void)?,
-        tracker: inout [String: Int]
+        tracker: inout [String: Int],
+        shouldStop: (@Sendable () -> Bool)?
     ) async throws -> String {
         var raw: [[String: Any]] = messages.map { ["role": $0.role, "content": $0.content] }
         while true {
+            if shouldStop?() == true { return "Cancelled." }
             let response = try await claudeRequest(config: config, system: system, messages: [], tools: tools, rawMessages: raw)
             let toolUses = response.toolUses
             if response.stopReason == "end_turn" || toolUses.isEmpty {
@@ -169,6 +172,7 @@ final class LLMClient {
 
             var results: [[String: Any]] = []
             for use in toolUses {
+                if shouldStop?() == true { return "Cancelled." }
                 let key = toolKey(use.name, use.input)
                 tracker[key, default: 0] += 1
                 if tracker[key, default: 0] >= 3 {
@@ -183,6 +187,7 @@ final class LLMClient {
                     content = error.localizedDescription
                     isError = true
                 }
+                if shouldStop?() == true { return "Cancelled." }
                 results.append([
                     "type": "tool_result",
                     "tool_use_id": use.id,
@@ -200,13 +205,15 @@ final class LLMClient {
         onTool: (@Sendable (String) -> Void)?,
         tracker: inout [String: Int],
         jsonMode: Bool = false,
-        reasoningEffort: String? = nil
+        reasoningEffort: String? = nil,
+        shouldStop: (@Sendable () -> Bool)? = nil
     ) async throws -> String {
         var raw: [[String: Any]] = [["role": "system", "content": system]]
         raw.append(contentsOf: messages.map { ["role": $0.role, "content": $0.content] })
         var useJsonMode = jsonMode
         var effort = reasoningEffort
         while true {
+            if shouldStop?() == true { return "Cancelled." }
             let response: LLMResponse
             do {
                 response = try await openAIRequest(config: config, messages: raw, tools: tools, rawMessages: nil,
@@ -236,6 +243,7 @@ final class LLMClient {
                 return response.text.trimmingCharacters(in: .whitespacesAndNewlines)
             }
             for use in response.toolUses {
+                if shouldStop?() == true { return "Cancelled." }
                 let key = toolKey(use.name, use.input)
                 tracker[key, default: 0] += 1
                 if tracker[key, default: 0] >= 3 {
@@ -248,6 +256,7 @@ final class LLMClient {
                 } catch {
                     content = error.localizedDescription
                 }
+                if shouldStop?() == true { return "Cancelled." }
                 raw.append([
                     "role": "tool",
                     "tool_call_id": use.id,

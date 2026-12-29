@@ -74,13 +74,17 @@ final class AgentRunner {
         let tab = config.tabForTask(task)
         let runConfig = config.configForTab(tab)
 
-        // Coding tasks are handled by OpenCode when it is installed: its JSON
-        // event stream is translated into the native OpenCode timeline. If it
-        // is missing, fall through to Trout's built-in sandbox agent.
-        if task.effectiveCategory == .coding,
-           let binary = OpenCodeRunner.findBinary(custom: runConfig.opencodeBinary) {
-            await runOpenCode(task: task, config: runConfig, binary: binary)
-            return
+        // Coding tasks use the native Swift backend by default. OpenCode is
+        // only used when explicitly selected in Settings.
+        if task.effectiveCategory == .coding {
+            if runConfig.codingBackend != "opencode" {
+                await runNativeCoding(task: task, config: runConfig)
+                return
+            }
+            if let binary = OpenCodeRunner.findBinary(custom: runConfig.opencodeBinary) {
+                await runOpenCode(task: task, config: runConfig, binary: binary)
+                return
+            }
         }
 
         let workspace = config.effectiveWorkDir
@@ -163,6 +167,106 @@ final class AgentRunner {
                                         message: "I couldn't finish \(task.title): \(error.localizedDescription)")
             _ = TaskStore.setStatus(taskID, .todo)
         }
+    }
+
+    // MARK: - Native coding sessions
+
+    private func runNativeCoding(task: Task, config: Config) async {
+        let taskID = task.id
+        let fm = FileManager.default
+        var project = task.projectPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        var isDir: ObjCBool = false
+        if project.isEmpty || !fm.fileExists(atPath: project, isDirectory: &isDir) || !isDir.boolValue {
+            let configured = config.effectiveWorkDir
+            if !configured.isEmpty { project = configured }
+        }
+        if !project.isEmpty, !project.hasPrefix("/") {
+            project = Paths.expandPath(project)
+        }
+        if project.isEmpty { project = Paths.defaultWorkspace.path }
+
+        var worktree: WorktreeInfo?
+        var runDirectory = project
+        if config.worktreeEnabled, GitWorktreeManager.isGitRepo(project) {
+            if let info = try? GitWorktreeManager.createOrReuse(project: project, taskID: taskID,
+                                                                 existing: WorktreeInfo(task: task)) {
+                worktree = info
+                runDirectory = info.path
+                TaskStore.setWorktree(taskID, repo: info.repo, path: info.path, branch: info.branch,
+                                      baseBranch: info.baseBranch, baseHead: info.baseHead)
+            }
+        }
+
+        let isFirst = task.comments.isEmpty
+        let prompt: String
+        if let last = task.comments.last, last.author == "user" {
+            prompt = isFirst ? "Task: \(task.title)\n\n\(last.body)" : last.body
+        } else if let lastUser = task.comments.last(where: { $0.author == "user" }) {
+            prompt = lastUser.body
+        } else {
+            prompt = "Work autonomously on this task, make the requested changes directly, run relevant checks if useful, and finish with a concise summary."
+        }
+        var messages: [LLMMessage] = []
+        for comment in task.comments.suffix(16) {
+            let role = comment.author == "user" ? "user" : "assistant"
+            let body = TextUtil.truncate(comment.body, 6000)
+            if let last = messages.last, last.role == role {
+                var merged = last
+                merged.content += "\n\n" + body
+                messages[messages.count - 1] = merged
+            } else {
+                messages.append(LLMMessage(role: role, content: body))
+            }
+        }
+        if messages.isEmpty || messages.last?.role != "user" {
+            messages.append(LLMMessage(role: "user", content: prompt))
+        }
+
+        TaskStore.setProcessing(taskID, true)
+        TaskStore.setActivity(taskID, "Starting native coding agent…")
+        defer {
+            TaskStore.setProcessing(taskID, false)
+            TaskStore.setActivity(taskID, "")
+        }
+        _ = TaskStore.clearOpenCode(taskID)
+        let result = await NativeCodingRunner.run(
+            taskID: taskID,
+            taskTitle: task.title,
+            taskDescription: task.description,
+            messages: messages,
+            project: runDirectory,
+            config: config,
+            onActivity: { activity in TaskStore.setActivity(taskID, activity) }
+        )
+
+        var resultFiles = result.files
+        if let worktree {
+            let changed = GitWorktreeManager.changedPaths(worktree)
+            if !changed.isEmpty {
+                resultFiles = changed
+            } else {
+                GitWorktreeManager.discard(worktree, taskID: taskID)
+                TaskStore.clearWorktree(taskID)
+            }
+        }
+        let title = task.title
+        if result.cancelled {
+            _ = TaskStore.setStatus(taskID, .todo)
+            _ = TaskStore.setNotifyOnFinish(taskID, false)
+            return
+        }
+        if let error = result.error, result.text.isEmpty {
+            _ = TaskStore.addComment(taskID: taskID, author: "agent", body: "*Native coding error: \(error)*")
+            TaskStore.queueFinishNotice(taskID: taskID, kind: "failed",
+                                        message: "I couldn't finish \(title): \(error)")
+            _ = TaskStore.setStatus(taskID, .todo)
+            return
+        }
+        var body = result.text.isEmpty ? "Done." : result.text
+        if let error = result.error { body += "\n\n*Native coding note: \(error)*" }
+        _ = TaskStore.addComment(taskID: taskID, author: "agent", body: body, files: resultFiles)
+        _ = TaskStore.finalizeRun(taskID)
+        TaskStore.queueFinishNotice(taskID: taskID, kind: "done", message: "Done: \(title).")
     }
 
     // MARK: - OpenCode coding sessions

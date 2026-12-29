@@ -309,12 +309,14 @@ final class ConductorEngine {
 
     private func stopTask(_ input: [String: Any]) throws -> String {
         let task = try lookupTask(input)
-        let killed = OpenCodeRunner.cancel(taskID: task.id)
-        if killed { TaskStore.setActivity(task.id, "Stopping OpenCode…") }
+        let killedOpenCode = OpenCodeRunner.cancel(taskID: task.id)
+        let killedNative = NativeCodingRunner.cancel(taskID: task.id)
+        let killed = killedOpenCode || killedNative
+        if killed { TaskStore.setActivity(task.id, "Stopping agent…") }
         _ = TaskStore.setStatus(task.id, .todo)
         _ = TaskStore.setNotifyOnFinish(task.id, false)
         record("stopped the agent for \(task.title)")
-        if killed { return "Stopping OpenCode for \"\(task.title)\" and marking it todo." }
+        if killed { return "Stopping the agent for \"\(task.title)\" and marking it todo." }
         return task.processing
             ? "Asked \(task.title) to stop; its current in-process run will finish, but no further run will start."
             : "\"\(task.title)\" is not running; it is still in todo."
