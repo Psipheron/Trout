@@ -223,6 +223,7 @@ final class LLMClient {
         var useJsonMode = jsonMode
         var effort = reasoningEffort
         var compactCount = 0
+        var emptyRetries = 0
         while true {
             if shouldStop?() == true { return "Cancelled." }
             if contextBudget > 0 && compactCount < 32 {
@@ -273,8 +274,19 @@ final class LLMClient {
             }
             raw.append(assistant)
             if response.toolUses.isEmpty {
-                return response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let visible = Self.visibleText(response.text)
+                if visible.isEmpty && emptyRetries < 3 && shouldStop?() != true {
+                    // Local models occasionally emit only reasoning/whitespace
+                    // with no tool call. Treat that as a dropped turn, not a
+                    // finished task, and ask the model to continue.
+                    emptyRetries += 1
+                    raw.removeLast()
+                    raw.append(["role": "user", "content": "Your previous response was empty or contained only reasoning. Do not stop. Continue the task by calling the next tool, or provide a concise final answer if the work is complete."])
+                    continue
+                }
+                return visible
             }
+            emptyRetries = 0
             for use in response.toolUses {
                 if shouldStop?() == true { return "Cancelled." }
                 let key = toolKey(use.name, use.input)
@@ -518,6 +530,15 @@ final class LLMClient {
         }
         let _ = reasoning
         return LLMResponse(text: text, toolUses: uses, stopReason: finish)
+    }
+
+    private static func visibleText(_ input: String) -> String {
+        var s = input
+        s = s.replacingOccurrences(of: "(?is) thinking.*?</think>", with: "", options: .regularExpression)
+        if let lower = s.range(of: " thinking", options: .caseInsensitive) {
+            s = String(s[..<lower.lowerBound])
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func estimateTokens(_ text: String) -> Int {

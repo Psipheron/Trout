@@ -274,7 +274,11 @@ enum NativeCodingRunner {
                 return RunResult(text: reply, files: executor.written, cancelled: true)
             }
             let clean = stripThinkBlocks(reply)
-            if !clean.isEmpty { NativeAgentTimeline.appendText(taskID, clean) }
+            if !clean.isEmpty {
+                NativeAgentTimeline.appendText(taskID, clean)
+            } else if executor.written.isEmpty {
+                return RunResult(text: "", files: executor.written, error: "model returned an empty response")
+            }
             return RunResult(text: clean, files: executor.written)
         } catch {
             NativeAgentLiveStore.end(taskID)
